@@ -689,6 +689,22 @@ class TestResetAt:
         assert result.reset_at.day == 1
         assert result.reset_at.hour == 0
 
+    def test_month_mid_year_advances_month(self):
+        # Pin the clock: with the real date this branch goes uncovered every
+        # December (only the year-wrap branch runs), failing the 100% gate.
+        from datetime import datetime as _dt, timezone
+        from unittest.mock import patch
+
+        frozen = _dt(2025, 6, 15, 10, 30, 0, tzinfo=timezone.utc)
+        with patch("auth_user_service.core.client.datetime") as mock_dt:
+            mock_dt.now.return_value = frozen
+            result = self.limiter._reset_at(Period.MONTH)
+
+        assert result.year == 2025
+        assert result.month == 7
+        assert result.day == 1
+        assert result.hour == 0
+
     def test_month_december_wraps_to_january(self):
         from datetime import datetime as _dt, timezone
         from unittest.mock import patch
