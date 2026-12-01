@@ -14,7 +14,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [2.2.4] - 2026-10-20
+## [2.2.4] - 2026-12-01
 
 Security release. The shipped `requirements_prod.lock` pinned versions of
 PyJWT and urllib3 with advisories published after the last green image scan
