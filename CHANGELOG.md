@@ -42,6 +42,45 @@ accepts `PyJWT>=2.9.0`. That makes this the complete diff a narrow
 `pip-compile --upgrade-package` would produce. The new hashes come from PyPI's
 JSON API. `examples/fastapi_full/requirements_prod.lock` already pins PyJWT
 `2.15.0` and does not ship urllib3, so it is unchanged.
+- **certifi `2026.7.22` → `2026.10.18`** (GHSA-6q48-6c7w-9gw2, critical:
+  bundled emSign roots with compromised intermediate keys), **dnspython
+  `2.8.0` → `2.9.2`** (CVE-2026-114605 and CVE-2026-128089, DoS) and **pyasn1 `0.6.4` → `0.6.5`**
+  (CVE-2026-119194, DoS) in both `auth_user_service/requirements_prod.lock`
+  and `examples/fastapi_full/requirements_prod.lock` — the image scan's
+  remaining findings on the shipped set.
+
+### Changed
+
+- **`auth-sdk-m8` floor `>=3.2.0` → `>=3.2.2`** in
+  `auth_user_service/requirements_base.txt`; the lock moves to `3.2.2` with
+  the pins it was released against (`python-dotenv` 1.2.4, `psycopg2-binary`
+  2.9.13, `greenlet` 3.5.6).
+- **Lock aligned with the raised floors** in `requirements_base.txt`
+  (`pydantic>=2.14.1`, `pymysql>=1.2.3`, `uvicorn>=0.54.0`): the shipped lock
+  still pinned `pydantic` 2.13.5, `pymysql` 1.2.0 and `uvicorn` 0.52.1. It now
+  pins `pydantic` 2.14.1 (with `pydantic-core` 2.50.1 and `typing-inspection`
+  0.4.5, which it requires), `pymysql` 1.2.3 and `uvicorn` 0.54.0.
+- **Examples on `fastapi-m8` `4.6.1`**: the floor `>=4.5.1` → `>=4.6.1` in
+  `examples/fastapi_full/requirements_base.txt`,
+  `examples/fastapi_minimal/requirements.txt` and the inline install in
+  `.github/workflows/database-integration.yaml`;
+  `examples/fastapi_full/requirements_prod.lock` moves to `fastapi-m8` 4.6.1,
+  `auth-sdk-m8` 3.2.2, `pyjwt` 2.15.1 and `python-dotenv` 1.2.4.
+- **Compose stacks pinned to `tepochtli/fa-auth-m8:2.2.4`**: `hardened_m8`
+  (base and `production` overlay) and `vault_dev_m8`, with the image tag
+  stated in `README.md`, `DOCKERHUB.md` and both stack READMEs.
+- All locks above were moved with `pip-compile --upgrade-package` for exactly
+  the named packages, under Python 3.14 as their headers record.
+- Dev and CI: `ruff` 0.16.0 → 0.17.1 (`requirements_dev.txt`);
+  `docker/setup-buildx-action` 4.4.1, `docker/build-push-action` 7.4.0,
+  `docker/setup-qemu-action` 4.4.0, `codecov/codecov-action` 7.1.1.
+
+### Fixed
+
+- `tests/core/client_test.py`: the non-December branch of
+  `RedisRateLimiter._reset_at(Period.MONTH)` was only reached through the real
+  clock, so in December the 100% coverage gate failed. A pinned mid-year
+  test now covers it in every month.
 
 ---
 
