@@ -85,7 +85,7 @@ jobs:
           pip-audit -r examples/fastapi_full/requirements_base.txt
 
       - name: Trivy filesystem scan (CRITICAL/HIGH CVEs and secrets)
-        uses: aquasecurity/trivy-action@d2a0b60797ff03db6132bd4e2b293f9b37081297 # master
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master
         with:
           scan-type: fs
           scan-ref: .
@@ -223,7 +223,7 @@ jobs:
           cache-from: type=gha
 
       - name: Trivy image scan (CRITICAL/HIGH CVEs — blocks PR on findings)
-        uses: aquasecurity/trivy-action@d2a0b60797ff03db6132bd4e2b293f9b37081297 # master
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master
         with:
           scan-type: image
           image-ref: fa-auth-m8:ci-scan
@@ -247,7 +247,7 @@ jobs:
           cache-from: type=gha
 
       - name: Trivy image scan of the example (CRITICAL/HIGH CVEs — blocks PR on findings)
-        uses: aquasecurity/trivy-action@d2a0b60797ff03db6132bd4e2b293f9b37081297 # master
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master
         with:
           scan-type: image
           image-ref: fa-auth-m8-example:ci-scan
