@@ -212,7 +212,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build image for scanning (amd64)
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: auth_user_service/Dockerfile
@@ -236,7 +236,7 @@ jobs:
       # template consumers copy, and example-smoke builds it on every run. Hold
       # it to the same gate as the service image (B30, G27).
       - name: Build the fastapi_full example image for scanning (amd64)
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: examples
           file: examples/fastapi_full/Dockerfile
