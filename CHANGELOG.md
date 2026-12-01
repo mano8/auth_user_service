@@ -44,7 +44,7 @@ JSON API. `examples/fastapi_full/requirements_prod.lock` already pins PyJWT
 `2.15.0` and does not ship urllib3, so it is unchanged.
 - **certifi `2026.7.22` → `2026.10.18`** (GHSA-6q48-6c7w-9gw2, critical:
   bundled emSign roots with compromised intermediate keys), **dnspython
-  `2.8.0` → `2.9.0`** (CVE-2026-114605, DoS) and **pyasn1 `0.6.4` → `0.6.5`**
+  `2.8.0` → `2.9.2`** (CVE-2026-114605 and CVE-2026-128089, DoS) and **pyasn1 `0.6.4` → `0.6.5`**
   (CVE-2026-119194, DoS) in both `auth_user_service/requirements_prod.lock`
   and `examples/fastapi_full/requirements_prod.lock` — the image scan's
   remaining findings on the shipped set.
