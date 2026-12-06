@@ -22,6 +22,7 @@ from auth_sdk_m8.utils.paths import find_dotenv
 from auth_sdk_m8.core.config import CommonSettings
 from auth_sdk_m8.observability.settings import ObservabilitySettingsMixin
 from auth_sdk_m8.schemas.auth import ASYMMETRIC_ALGORITHMS
+from auth_sdk_m8.security.consumer_auth import MAX_DIGESTS_PER_CLIENT
 from auth_user_service.core.key_ids import derive_kid, public_key_kind
 # pylint: disable=invalid-name, import-outside-toplevel
 
@@ -43,13 +44,44 @@ class ConsumerCredentialConfig(BaseModel):
     dedicated §3.12 grant, never implied by ``introspection``, and the consumer
     id holding it **is** the API-key audience — see the README's *Provisioning
     the ``API_KEY_INTROSPECTION`` scope* runbook before granting or rotating it.
-    See :mod:`auth_user_service.core.consumer_registry`.
+
+    ``secret`` may also be a **list of two** distinct secrets — the current one
+    and the next one — for a rotation overlap (auth-sdk-m8 3.3.0,
+    ``MAX_DIGESTS_PER_CLIENT``): either authenticates the same consumer id, so
+    the secret is rotated in place with no ``401``/``503`` window and the id's
+    API-key audience bindings are untouched. Each entry is auto-detected
+    independently. An empty list, more than two, or a repeated value is refused
+    at startup. See :mod:`auth_user_service.core.consumer_registry`.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    secret: SecretStr
+    secret: SecretStr | list[SecretStr]
     scopes: list[str] = Field(default_factory=list)
+
+    @field_validator("secret")
+    @classmethod
+    def _secret_overlap_bounds(
+        cls, value: SecretStr | list[SecretStr]
+    ) -> SecretStr | list[SecretStr]:
+        """Hold one secret, or a list of 1-2 distinct ones (a rotation overlap)."""
+        if isinstance(value, SecretStr):
+            return value
+        if not 1 <= len(value) <= MAX_DIGESTS_PER_CLIENT:
+            raise ValueError(
+                f"secret must hold between 1 and {MAX_DIGESTS_PER_CLIENT} "
+                f"values, got {len(value)}"
+            )
+        raw = [item.get_secret_value() for item in value]
+        if len(set(raw)) != len(raw):
+            raise ValueError("secret repeats a value")
+        return value
+
+    def secret_values(self) -> tuple[str, ...]:
+        """Return the configured secret(s) as plain strings, in order."""
+        if isinstance(self.secret, SecretStr):
+            return (self.secret.get_secret_value(),)
+        return tuple(item.get_secret_value() for item in self.secret)
 
 
 class Settings(ObservabilitySettingsMixin, CommonSettings):
@@ -346,6 +378,9 @@ class Settings(ObservabilitySettingsMixin, CommonSettings):
     # short-TTL service tokens minted at {API_PREFIX}/private/v1/service-token and
     # backs /health detail-gating + /metrics (1.4). Supply as a JSON object, e.g.
     #   PRIVATE_API_CONSUMERS='{"media-service":{"secret":"sha256$..","scopes":["introspection"]}}'
+    # During a secret rotation an entry's "secret" may be a list of two (current
+    # and next, auth-sdk-m8 3.3.0): either authenticates the same consumer id, so
+    # the rotation has no 401/503 window. More than two is refused at startup.
     PRIVATE_API_CONSUMERS: dict[str, ConsumerCredentialConfig] = Field(
         default_factory=dict
     )
