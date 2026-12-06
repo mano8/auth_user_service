@@ -45,3 +45,4 @@ SESSION_SECRET=CiTest-SessionSecret-fa-auth2024-AbCd
 TOKENS_ENCRYPTION_KEY=CiTest-TokensEnc-fa-auth2024-AbCd
 GOOGLE_CLIENT_ID=fake-ci-client.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=CiTest-GoogleSecret-fa-auth2024-AbCd
+GOOGLE_OAUTH_REDIRECT_URI=https://localhost:8000/user/google-auth/oauth-callback/
