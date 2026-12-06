@@ -84,9 +84,9 @@ asyncpg==0.31.0 \
     --hash=sha256:f6b56b91bb0ffc328c4e3ed113136cddd9deefdf5f79ab448598b9772831df44 \
     --hash=sha256:f890de5e1e4f7e14023619399a471ce4b71f5418cd67a51853b9910fdfa73696
     # via -r requirements_base.txt
-auth-sdk-m8[config,events,fastapi,observability,security]==3.2.2 \
-    --hash=sha256:ae542b72b963b85b6c2a14416f3ff335511f02821a157a1cab1cd35ac40e0d6d \
-    --hash=sha256:c20a22d2d782a33ea99a4d858e8cd7e16310a831e7a99ee5d2ba2ecbed94de5d
+auth-sdk-m8[config,events,fastapi,observability,security]==3.2.3 \
+    --hash=sha256:7f55fa34f1450e966c11623a2f1c3b080cd0ecd87f3752e75b5944b7ceac8ea0 \
+    --hash=sha256:c08df01d257e69d58ae9cc7e59c9cd36ec739195026ca61b0c0483a451c0c0d0
     # via fastapi-m8
 bcrypt==5.0.0 \
     --hash=sha256:046ad6db88edb3c5ece4369af997938fb1c19d6a699b9c1b27b0db432faae4c4 \
@@ -331,9 +331,9 @@ fastapi==0.141.1 \
     # via
     #   auth-sdk-m8
     #   fastapi-m8
-fastapi-m8[db,mysql,postgres]==4.6.1 \
-    --hash=sha256:2922799595d565dafd7e858f9036e4094a6fd83ae127a6867da5ad28239cbc34 \
-    --hash=sha256:5001b181f406eb15c92f8bbf374f18894ff13f5372391dc17c1d7f3a63665298
+fastapi-m8[db,mysql,postgres]==4.6.2 \
+    --hash=sha256:745819e165af45046cd8cec234200ae0c315f0a154a396aa2ff0ffb1171b33ea \
+    --hash=sha256:d796e95869e7c04f1b8fea801ed5e126d882a98dbc3579ba91471462a0dec079
     # via -r requirements_base.txt
 google-auth==2.58.0 \
     --hash=sha256:55e30cf15e737de92c5323d78cda8a83fcd57e7ffbaf900c4600039fd60a80fd \

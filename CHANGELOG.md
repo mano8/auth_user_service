@@ -14,6 +14,33 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [2.2.5] - 2026-12-06
+
+Dependency release: cascades `auth-sdk-m8` 3.2.3 and `fastapi-m8` 4.6.2 and
+moves `redis` to 8. No API or behaviour change.
+
+### Changed
+
+- **`auth-sdk-m8` floor `>=3.2.2` → `>=3.2.3`** in
+  `auth_user_service/requirements_base.txt`; the lock moves narrowly to
+  `3.2.3` (licence metadata and release-SBOM fix only).
+- **`redis` `>=5.3.1,<6.0.0` → `>=8.1.0,<9.0.0`** (Dependabot #134); the
+  shipped lock moves `redis` 5.3.1 → 8.2.0. `PyJWT` is no longer pulled in
+  through `redis`, only through the direct requirement.
+- **Examples on `fastapi-m8` `4.6.2`**: the floor `>=4.6.1` → `>=4.6.2` in
+  `examples/fastapi_full/requirements_base.txt`,
+  `examples/fastapi_minimal/requirements.txt` and the inline install in
+  `.github/workflows/database-integration.yaml`;
+  `examples/fastapi_full/requirements_prod.lock` moves to `fastapi-m8` 4.6.2
+  and `auth-sdk-m8` 3.2.3.
+- **Compose stacks pinned to `tepochtli/fa-auth-m8:2.2.5`**: `hardened_m8`
+  (base + `production`) and `vault_dev_m8`, with `README.md`, `DOCKERHUB.md`
+  and the stack READMEs.
+- The database-integration job's note no longer cites the example's `redis`
+  line contradicting the issuer's `redis<6.0.0` pin; both are now on 8.
+
+---
+
 ## [2.2.4] - 2026-12-01
 
 Security release. The shipped `requirements_prod.lock` pinned versions of
