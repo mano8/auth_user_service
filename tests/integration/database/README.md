@@ -78,8 +78,8 @@ applies.
 The job therefore installs `fastapi-m8` and `python-slugify` on top of
 `auth_user_service/requirements_dev.txt` — the example's audit import chain, and
 nothing more. `examples/fastapi_full/requirements_base.txt` is deliberately not
-installed here: its `redis>=8.0.1` line contradicts the issuer's `redis<6.0.0`
-pin, and this job runs the issuer's code rather than only type-checking it.
+installed here: this job runs the issuer's code rather than only
+type-checking it, so the issuer's own pins stay authoritative.
 
 ## CI policy
 

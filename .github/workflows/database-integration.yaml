@@ -158,12 +158,12 @@ jobs:
       # The example-chain module imports the bundled example's audit code so the
       # purge under test is the one `fastapi_full` ships. Only that import chain
       # is installed, never `examples/fastapi_full/requirements_base.txt` as a
-      # whole: its `redis>=8.0.1` line contradicts the issuer's `redis<6.0.0`
-      # pin, and this job — unlike `typecheck` — actually runs the issuer's code.
+      # whole: this job — unlike `typecheck` — actually runs the issuer's code,
+      # so the issuer's own pins stay authoritative.
       - name: Install dependencies
         run: |
           pip install -r auth_user_service/requirements_dev.txt
-          pip install "fastapi-m8[db,mysql,postgres]>=4.6.1,<5.0.0" \
+          pip install "fastapi-m8[db,mysql,postgres]>=4.6.2,<5.0.0" \
                       "python-slugify>=8.0.4"
 
       # The suite waits for the service container with the real driver rather

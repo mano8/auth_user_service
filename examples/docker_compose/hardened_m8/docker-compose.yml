@@ -200,7 +200,7 @@ services:
     restart: unless-stopped
 
   auth_user_service:
-    image: tepochtli/fa-auth-m8:2.2.4
+    image: tepochtli/fa-auth-m8:2.2.5
     security_opt:
       - no-new-privileges:true
     cap_drop:

@@ -18,13 +18,13 @@ bcrypt>=5.0.0
 python-multipart>=0.0.32
 itsdangerous>=2.2.0
 
-redis>=5.3.1,<6.0.0
+redis>=8.1.0,<9.0.0
 
 httpx>=0.28.1
 
 google-auth>=2.56.3
 requests>=2.34.2
-auth-sdk-m8>=3.2.2,<4.0.0
+auth-sdk-m8>=3.2.3,<4.0.0
 
 # Optional observability (required when METRICS_ENABLED=true)
 prometheus-client>=0.26.0
