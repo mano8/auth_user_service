@@ -19,6 +19,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from auth_user_service.routes import api_router
 from auth_user_service.core.config import settings
+from auth_user_service.core.client_ip import TrustedProxyMiddleware
 from auth_user_service.events import get_hub, init_hub
 from auth_user_service.events import metrics as _event_metrics
 from auth_user_service.services import outbox_metrics as _outbox_metrics
@@ -425,6 +426,13 @@ if settings.ALLOWED_HOSTS:
     if not _is_prod and "testserver" not in _allowed_hosts:
         _allowed_hosts = [*_allowed_hosts, "testserver"]
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts)
+
+# TrustedProxyMiddleware — the one client-IP source (S1B, N54/N120), added last
+# so it is the outermost layer and every later one (logs, metrics, rate
+# limiters) sees the address it resolved. Forwarded headers count only when the
+# raw TCP peer is inside TRUSTED_PROXY_IPS; uvicorn runs with
+# --no-proxy-headers, so nothing else rewrites the address.
+app.add_middleware(TrustedProxyMiddleware)
 
 app.include_router(api_router, prefix=settings.API_PREFIX)
 

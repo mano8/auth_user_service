@@ -100,6 +100,15 @@ class SelfPromotionError(RoleAdminError):
     """
 
 
+class CombinedCredentialChange(RoleAdminError):
+    """One update would change the email **and** set a password (S1B, decision 9).
+
+    Email and password never change together: each is a separate,
+    separately revoking identity transition. Mapped by the route to
+    ``400 email_password_change_combined``; nothing is written.
+    """
+
+
 def is_active_canonical_superuser(user: User) -> bool:
     """The centralized "active canonical superuser" predicate (3.5.3).
 
@@ -199,8 +208,38 @@ def _is_promotion(previous_role: RoleType, intended_role: RoleType) -> bool:
 
 
 def _lock_user_row(session: Session, user: User) -> None:
-    """Lock the target user row ``FOR UPDATE`` (fixed order: policy → user)."""
-    session.exec(select(User).where(col(User.id) == user.id).with_for_update()).first()
+    """Lock the target user row ``FOR UPDATE`` and refresh it (policy → user).
+
+    ``populate_existing`` reloads *user* from the locked row, so every decision
+    taken after the lock — the combined-change comparison, the
+    last-superuser check, the generation bump — reads the committed state, not
+    the copy the route loaded before the lock (S1B, N39).
+    """
+    session.exec(
+        select(User)
+        .where(col(User.id) == user.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+
+
+def _requests_credential_change(user_in: UserUpdate) -> bool:
+    """Whether the update carries an email or a password (a credential write)."""
+    return user_in.email is not None or user_in.password is not None
+
+
+def reject_combined_credential_change(db_user: User, user_in: UserUpdate) -> None:
+    """Refuse an update that would change the email and set a password.
+
+    *user_in*'s email is already normalized by its schema; the comparison is
+    the same one that decides an applied email change below, so an echoed
+    unchanged email with a password is accepted. The route runs it as a fast
+    fail; :func:`change_user_authorization` runs it again against the locked
+    row, where it is authoritative.
+    """
+    email_changes = user_in.email is not None and user_in.email != db_user.email
+    if email_changes and user_in.password is not None:
+        raise CombinedCredentialChange("email_password_change_combined")
 
 
 @dataclass(frozen=True)
@@ -307,8 +346,11 @@ def change_user_authorization(
     transition and also clears ``email_verified`` (S1A). A new ``password`` is
     applied through the password mutation service (A4): it is refused for a
     non-PASSWORD account (``PasswordNotAllowed``, nothing written) and, when
-    applied, counts as a transition too. Any other profile update takes no lock
-    and revokes nothing. Returns an :class:`AuthorizationChangeResult` carrying the
+    applied, counts as a transition too. An update carrying an email or a
+    password takes the user-row lock and re-reads the row; one that would change
+    the email **and** set a password is refused (``CombinedCredentialChange``,
+    nothing written) against that locked row (S1B). Any other profile update
+    takes no lock and revokes nothing. Returns an :class:`AuthorizationChangeResult` carrying the
     refreshed user, its current generation, and whether revocation was enqueued.
 
     A single ``edit`` privileged-action audit row is written **in this
@@ -322,8 +364,18 @@ def change_user_authorization(
     policy: Optional[SecurityPolicy] = None
     if intent.affects_set:
         policy = acquire_superuser_set_lock(session)
+    if intent.affects_set or _requests_credential_change(user_in):
+        # Credential writes take the user-row lock too (S1B, N39), in the same
+        # order as role changes (superuser-set lock first, when needed). The
+        # lock refreshes the row, so the intent is re-read from it.
         _lock_user_row(session, db_user)
+        intent = _resolve_update_intent(db_user, user_in)
+        _reject_self_promotion(actor_id=actor_id, db_user=db_user, intent=intent)
+    if intent.affects_set:
         _enforce_last_superuser_invariant(session, db_user, intent)
+    # Authoritative under the row lock: compared with the locked row's email
+    # right before mutating, so a concurrent email change is seen.
+    reject_combined_credential_change(db_user, user_in)
 
     previous_email = db_user.email
     password_changed = user_in.password is not None

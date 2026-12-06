@@ -7,6 +7,7 @@ This module provides Redis-backed utilities for:
 """
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Final, Optional, cast
@@ -14,6 +15,55 @@ from typing import Final, Optional, cast
 from redis import Redis
 
 from auth_sdk_m8.schemas.base import Period
+
+# One Lua script charges every fixed-window counter (S1B, N47). For each key it
+# first creates the key **with** its TTL (``SET … PX … NX``), then increments
+# it: ``INCR`` keeps an existing TTL, and a script that fails partway does not
+# roll back its earlier writes, so this order means a key never exists without
+# its TTL. The previous shape — ``INCR``, then ``EXPIRE`` on the first hit — was
+# two round trips: a crash or a Redis error between them left a counter with no
+# TTL, a permanent lockout. ``PTTL == -1`` also repairs a key that the old shape
+# already left without a TTL. Run with ``EVAL``: the maintained compose ACLs
+# grant ``+eval`` (refresh rotation uses it) but not ``EVALSHA``/``SCRIPT``.
+_INCR_WITH_TTL_SCRIPT: Final[str] = """
+local counts = {}
+for i, key in ipairs(KEYS) do
+  local ttl_ms = tonumber(ARGV[i])
+  redis.call('SET', key, '0', 'PX', ttl_ms, 'NX')
+  if redis.call('PTTL', key) == -1 then
+    redis.call('PEXPIRE', key, ttl_ms)
+  end
+  counts[i] = redis.call('INCR', key)
+end
+return counts
+"""
+
+
+def incr_with_ttl(client: Redis, charges: Sequence[tuple[str, int]]) -> list[int]:
+    """Increment every ``(key, ttl_seconds)`` counter atomically; return the counts.
+
+    All keys are charged in one script call, so a caller that needs several
+    windows (per actor **and** per IP) sees them advance together. A new key is
+    created with its TTL before it is incremented, so no failure can leave a
+    counter without an expiry (N47).
+    """
+    if not charges:
+        raise ValueError("incr_with_ttl needs at least one key")
+    keys: list[str] = []
+    ttls_ms: list[str] = []
+    for key, ttl_seconds in charges:
+        if ttl_seconds <= 0:
+            raise ValueError("incr_with_ttl needs a positive TTL")
+        keys.append(key)
+        ttls_ms.append(str(ttl_seconds * 1000))
+    result = cast(
+        list[int],
+        client.eval(_INCR_WITH_TTL_SCRIPT, len(keys), *keys, *ttls_ms),
+    )
+    counts = [int(count) for count in result]
+    if len(counts) != len(keys):
+        raise RuntimeError("incr_with_ttl: Redis returned an unexpected reply")
+    return counts
 
 
 @dataclass
@@ -243,12 +293,12 @@ class LoginRateLimiter:
         """
         Increment the attempt counter and return True if still within limit.
 
-        Sets the expiry on the first attempt so the window is self-cleaning.
+        The key is created with its window TTL in the same script
+        (:func:`incr_with_ttl`), so the window is always self-cleaning.
         """
-        key = self._key(identifier)
-        count = cast(int, self.client.incr(key))
-        if count == 1:
-            self.client.expire(key, self.window_seconds)
+        (count,) = incr_with_ttl(
+            self.client, [(self._key(identifier), self.window_seconds)]
+        )
         return count <= self.max_requests
 
     def reset(self, identifier: str) -> None:
@@ -294,10 +344,7 @@ class LoginIpRateLimiter:
 
     def is_allowed(self, ip: str) -> bool:
         """Increment the per-IP counter and return True if still within limit."""
-        key = self._key(ip)
-        count = cast(int, self.client.incr(key))
-        if count == 1:
-            self.client.expire(key, self.window_seconds)
+        (count,) = incr_with_ttl(self.client, [(self._key(ip), self.window_seconds)])
         return count <= self.max_requests
 
 
@@ -332,10 +379,9 @@ class RefreshRateLimiter:
         Counts successful and failed rotations alike — the goal is to bound
         the request rate, not just reject bad tokens.
         """
-        key = self._key(user_id)
-        count = cast(int, self.client.incr(key))
-        if count == 1:
-            self.client.expire(key, self.window_seconds)
+        (count,) = incr_with_ttl(
+            self.client, [(self._key(user_id), self.window_seconds)]
+        )
         return count <= self.max_requests
 
 
@@ -366,10 +412,7 @@ class ExchangeRateLimiter:
 
     def is_allowed(self, ip: str) -> bool:
         """Increment attempt counter and return True if still within limit."""
-        key = self._key(ip)
-        count = cast(int, self.client.incr(key))
-        if count == 1:
-            self.client.expire(key, self.window_seconds)
+        (count,) = incr_with_ttl(self.client, [(self._key(ip), self.window_seconds)])
         return count <= self.max_requests
 
 
@@ -402,10 +445,9 @@ class SuperuserProbeRateLimiter:
 
     def is_allowed(self, user_id: str) -> bool:
         """Increment the per-user counter and return True if still within limit."""
-        key = self._key(user_id)
-        count = cast(int, self.client.incr(key))
-        if count == 1:
-            self.client.expire(key, self.window_seconds)
+        (count,) = incr_with_ttl(
+            self.client, [(self._key(user_id), self.window_seconds)]
+        )
         return count <= self.max_requests
 
 
@@ -437,10 +479,9 @@ class AuditLogRateLimiter:
 
     def is_allowed(self, user_id: str) -> bool:
         """Increment the per-user counter and return True if still within limit."""
-        key = self._key(user_id)
-        count = cast(int, self.client.incr(key))
-        if count == 1:
-            self.client.expire(key, self.window_seconds)
+        (count,) = incr_with_ttl(
+            self.client, [(self._key(user_id), self.window_seconds)]
+        )
         return count <= self.max_requests
 
 
@@ -474,10 +515,9 @@ class AuditPurgeRateLimiter:
 
     def is_allowed(self, user_id: str) -> bool:
         """Increment the per-user counter and return True if still within limit."""
-        key = self._key(user_id)
-        count = cast(int, self.client.incr(key))
-        if count == 1:
-            self.client.expire(key, self.window_seconds)
+        (count,) = incr_with_ttl(
+            self.client, [(self._key(user_id), self.window_seconds)]
+        )
         return count <= self.max_requests
 
 
@@ -511,11 +551,67 @@ class ApiKeyPurgeRateLimiter:
 
     def is_allowed(self, user_id: str) -> bool:
         """Increment the per-user counter and return True if still within limit."""
-        key = self._key(user_id)
-        count = cast(int, self.client.incr(key))
-        if count == 1:
-            self.client.expire(key, self.window_seconds)
+        (count,) = incr_with_ttl(
+            self.client, [(self._key(user_id), self.window_seconds)]
+        )
         return count <= self.max_requests
+
+
+class ReauthRateLimiter:
+    """Re-authentication throttle, per actor **and** per IP (S1B, N26).
+
+    Guards every ``current_password`` check of an authenticated caller (the
+    email change and the password change). Each attempt is **pre-charged**:
+    both counters advance in one :func:`incr_with_ttl` call *before* the hash is
+    verified, so N concurrent wrong passwords cannot all pass a check-then-count
+    gate and all hash. Over either limit, the caller gets ``429`` and no hash is
+    computed.
+
+    The per-actor window has the shape of the per-email login limiter. The
+    per-IP window is deliberately looser, so one user's wrong attempts behind a
+    shared NAT cannot lock re-authentication for everyone else on that address,
+    and it is below the login per-IP cap. A successful verification resets only
+    the per-actor counter (:meth:`reset_actor`); the per-IP counter is never
+    reset, so a success cannot reopen a shared address's budget.
+
+    The thresholds are code constants in this release (no setting). The
+    ``security:`` prefix is covered by every maintained compose example's
+    ``~security:*`` ACL pattern.
+    """
+
+    ACTOR_MAX_REQUESTS: Final[int] = 5
+    IP_MAX_REQUESTS: Final[int] = 20
+    WINDOW_SECONDS: Final[int] = 900  # 15 minutes
+    ACTOR_PREFIX: Final[str] = "security:reauth:actor:"
+    IP_PREFIX: Final[str] = "security:reauth:ip:"
+    MAX_ID_LEN: Final[int] = 45  # covers IPv4 + IPv6 + port
+
+    def __init__(self, client: Redis) -> None:
+        self.client = client
+
+    def _actor_key(self, user_id: str) -> str:
+        return f"{self.ACTOR_PREFIX}{user_id}"
+
+    def _ip_key(self, ip: str) -> str:
+        safe = "".join(c for c in ip if c.isprintable())
+        return f"{self.IP_PREFIX}{safe[: self.MAX_ID_LEN]}"
+
+    def charge(self, user_id: str, ip: str) -> bool:
+        """Charge one attempt to both windows; True while both are within limit."""
+        actor_count, ip_count = incr_with_ttl(
+            self.client,
+            [
+                (self._actor_key(user_id), self.WINDOW_SECONDS),
+                (self._ip_key(ip), self.WINDOW_SECONDS),
+            ],
+        )
+        return actor_count <= self.ACTOR_MAX_REQUESTS and (
+            ip_count <= self.IP_MAX_REQUESTS
+        )
+
+    def reset_actor(self, user_id: str) -> None:
+        """Clear the per-actor counter after a verified password."""
+        self.client.delete(self._actor_key(user_id))
 
 
 _ROTATE_SCRIPT = """

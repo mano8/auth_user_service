@@ -10,10 +10,12 @@ from auth_user_service.services.password import (
     PasswordNotAllowed,
 )
 from auth_user_service.services.role_admin import (
+    CombinedCredentialChange,
     LastSuperuserError,
     SelfPromotionError,
     change_user_authorization,
     delete_user_account,
+    reject_combined_credential_change,
 )
 from auth_user_service.core.deps import (
     CurrentUser,
@@ -201,7 +203,10 @@ def update_current_user(
     ``auth_generation`` and ``revocation_enqueued`` once it commits (3.5.2).
     A new ``password`` goes through the password mutation service: refused
     (``403``) for an account that does not sign in with a password, and
-    applied as a transition that revokes every session (A4).
+    applied as a transition that revokes every session (A4). The email and the
+    password never change in one request: an update that would change the
+    email and sets a password answers ``400 email_password_change_combined``
+    and applies nothing; an echoed unchanged email is accepted (S1B).
     """
     try:
         db_user = session.get(User, user_id)
@@ -210,6 +215,9 @@ def update_current_user(
                 status_code=404,
                 detail="The user with this id does not exist in the system",
             )
+        # Fast fail before any lock, write, audit row, or revocation. The
+        # authoritative check runs again under the row lock in the service.
+        reject_combined_credential_change(db_user, user_in)
         if user_in.email:
             existing_user = UserController.get_user_by_email(
                 session=session, email=user_in.email
@@ -231,6 +239,11 @@ def update_current_user(
             auth_generation=result.auth_generation,
             revocation_enqueued=result.revocation_enqueued,
         )
+    except CombinedCredentialChange as ex:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="email_password_change_combined",
+        ) from ex
     except SelfPromotionError as ex:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

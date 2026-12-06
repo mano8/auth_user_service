@@ -43,6 +43,16 @@ def _user(*, is_superuser: bool = False, user_id: uuid.UUID | None = None) -> Ma
     return m
 
 
+def _reauth_kwargs(redis: object = "default", ip: str = "203.0.113.5") -> dict:
+    """The request and Redis the re-auth throttle reads (S1B), within limits."""
+    request = MagicMock()
+    request.client.host = ip
+    if redis == "default":
+        redis = MagicMock()
+        redis.eval.return_value = [1, 1]
+    return {"request": request, "redis": redis}
+
+
 def _mock_session(db_user: object = None) -> MagicMock:
     s = MagicMock()
     s.get.return_value = db_user
@@ -84,6 +94,7 @@ class TestUpdateUserMe:
         """No email in payload — no re-authentication, no revocation."""
         generation = sample_user.auth_generation
         result = update_user_me(
+            **_reauth_kwargs(),
             session=db_session,
             current_user=sample_user,
             user_in=UserUpdateMe(full_name="Updated Name"),
@@ -98,6 +109,7 @@ class TestUpdateUserMe:
         """Re-sending the current address needs no password and revokes nothing."""
         generation = sample_user.auth_generation
         result = update_user_me(
+            **_reauth_kwargs(),
             session=db_session,
             current_user=sample_user,
             user_in=UserUpdateMe(email=sample_user.email),
@@ -110,6 +122,7 @@ class TestUpdateUserMe:
     def test_null_email_is_ignored(self, db_session, sample_user) -> None:
         email = sample_user.email
         result = update_user_me(
+            **_reauth_kwargs(),
             session=db_session,
             current_user=sample_user,
             user_in=UserUpdateMe.model_validate({"email": None, "full_name": "N"}),
@@ -121,6 +134,7 @@ class TestUpdateUserMe:
     ) -> None:
         new_email = f"new_{uuid.uuid4().hex[:8]}@example.com"
         result = update_user_me(
+            **_reauth_kwargs(),
             session=db_session,
             current_user=sample_user,
             user_in=UserUpdateMe(email=new_email, current_password=TEST_PASSWORD),
@@ -134,6 +148,7 @@ class TestUpdateUserMe:
         email = sample_user.email
         with pytest.raises(HTTPException) as exc:
             update_user_me(
+                **_reauth_kwargs(),
                 session=db_session,
                 current_user=sample_user,
                 user_in=UserUpdateMe(email="nopass@example.com"),
@@ -148,6 +163,7 @@ class TestUpdateUserMe:
     ) -> None:
         with pytest.raises(HTTPException) as exc:
             update_user_me(
+                **_reauth_kwargs(),
                 session=db_session,
                 current_user=sample_user,
                 user_in=UserUpdateMe(
@@ -161,6 +177,7 @@ class TestUpdateUserMe:
         email = google_user.email
         with pytest.raises(HTTPException) as exc:
             update_user_me(
+                **_reauth_kwargs(),
                 session=db_session,
                 current_user=google_user,
                 user_in=UserUpdateMe(
@@ -175,6 +192,7 @@ class TestUpdateUserMe:
         self, db_session, google_user
     ) -> None:
         result = update_user_me(
+            **_reauth_kwargs(),
             session=db_session,
             current_user=google_user,
             user_in=UserUpdateMe(full_name="Renamed"),
@@ -186,6 +204,7 @@ class TestUpdateUserMe:
     ) -> None:
         with pytest.raises(HTTPException) as exc:
             update_user_me(
+                **_reauth_kwargs(),
                 session=db_session,
                 current_user=sample_user,
                 user_in=UserUpdateMe(
@@ -200,6 +219,7 @@ class TestUpdateUserMe:
         """The password is checked before the address is looked up."""
         with pytest.raises(HTTPException) as exc:
             update_user_me(
+                **_reauth_kwargs(),
                 session=db_session,
                 current_user=sample_user,
                 user_in=UserUpdateMe(
@@ -213,6 +233,7 @@ class TestUpdateUserMe:
         session = _mock_session(db_user=None)
         with pytest.raises(HTTPException) as exc:
             update_user_me(
+                **_reauth_kwargs(),
                 session=session,
                 current_user=sample_user,
                 user_in=UserUpdateMe(full_name="New Name"),
@@ -228,6 +249,7 @@ class TestUpdateUserMe:
         ) as mock_handle:
             mock_handle.return_value = MagicMock()
             update_user_me(
+                **_reauth_kwargs(),
                 session=session,
                 current_user=sample_user,
                 user_in=UserUpdateMe(full_name="New Name"),
@@ -245,6 +267,7 @@ class TestUpdateUserMe:
         }
         original_superuser = sample_user.is_superuser
         result = update_user_me(
+            **_reauth_kwargs(),
             session=db_session,
             current_user=sample_user,
             user_in=user_in,
@@ -269,13 +292,20 @@ class TestUpdatePasswordMe:
         session = _mock_session(db_user=None)
         body = UpdatePassword(current_password=_PASS, new_password=_NEW_PASS)
         with pytest.raises(HTTPException) as exc:
-            update_password_me(session=session, body=body, current_user=sample_user)
+            update_password_me(
+                **_reauth_kwargs(), session=session, body=body, current_user=sample_user
+            )
         assert exc.value.status_code == 404
 
     def test_wrong_password_raises_400(self, db_session, sample_user) -> None:
         body = UpdatePassword(current_password=_PASS, new_password=_NEW_PASS)
         with pytest.raises(HTTPException) as exc:
-            update_password_me(session=db_session, body=body, current_user=sample_user)
+            update_password_me(
+                **_reauth_kwargs(),
+                session=db_session,
+                body=body,
+                current_user=sample_user,
+            )
         assert exc.value.status_code == 400
         assert exc.value.detail == "Incorrect password"
 
@@ -284,14 +314,24 @@ class TestUpdatePasswordMe:
             current_password=TEST_PASSWORD, new_password=TEST_PASSWORD
         )
         with pytest.raises(HTTPException) as exc:
-            update_password_me(session=db_session, body=body, current_user=sample_user)
+            update_password_me(
+                **_reauth_kwargs(),
+                session=db_session,
+                body=body,
+                current_user=sample_user,
+            )
         assert exc.value.status_code == 400
         assert "same" in exc.value.detail
 
     def test_google_account_raises_403(self, db_session, google_user) -> None:
         body = UpdatePassword(current_password=TEST_PASSWORD, new_password=_NEW_PASS)
         with pytest.raises(HTTPException) as exc:
-            update_password_me(session=db_session, body=body, current_user=google_user)
+            update_password_me(
+                **_reauth_kwargs(),
+                session=db_session,
+                body=body,
+                current_user=google_user,
+            )
         assert exc.value.status_code == 403
         db_session.refresh(google_user)
         assert google_user.hashed_password is None
@@ -303,7 +343,7 @@ class TestUpdatePasswordMe:
         body = UpdatePassword(current_password=TEST_PASSWORD, new_password=_NEW_PASS)
 
         result = update_password_me(
-            session=db_session, body=body, current_user=sample_user
+            **_reauth_kwargs(), session=db_session, body=body, current_user=sample_user
         )
 
         assert "Password" in result.message
@@ -328,7 +368,9 @@ class TestUpdatePasswordMe:
             ) as mock_handle,
         ):
             mock_handle.return_value = MagicMock()
-            update_password_me(session=session, body=body, current_user=sample_user)
+            update_password_me(
+                **_reauth_kwargs(), session=session, body=body, current_user=sample_user
+            )
         mock_handle.assert_called_once()
 
 

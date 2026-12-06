@@ -24,9 +24,12 @@ if ! ./auth_user_service/scripts/pre_start.sh; then
     exit 1  # Ensure the script exits if needed
 fi
 
-# CIDRs that uvicorn will trust as a reverse proxy for X-Forwarded-For.
-# Override via env to match your deployment network.
-TRUSTED_PROXY_IPS="${TRUSTED_PROXY_IPS:-172.16.0.0/12}"
+# Forwarded headers are resolved by the application, never by uvicorn
+# (S1B, N120): the app's TrustedProxyMiddleware reads X-Forwarded-For and
+# X-Forwarded-Proto only when the raw TCP peer is inside TRUSTED_PROXY_IPS
+# (a validated setting, default 172.16.0.0/12), then applies the
+# TRUSTED_PROXY_COUNT hop rule. --no-proxy-headers stops uvicorn from rewriting
+# the client address first with its own, weaker rule.
 
 if [ "$VSCODE_DEBUG" = "true" ]; then
   echo "Starting auth_user_service under VS Code debugpy..."
@@ -35,11 +38,9 @@ if [ "$VSCODE_DEBUG" = "true" ]; then
     --wait-for-client \
     -m uvicorn auth_user_service.main:app \
       --host 0.0.0.0 --port 8000 --reload \
-      --proxy-headers \
-      --forwarded-allow-ips="${TRUSTED_PROXY_IPS}"
+      --no-proxy-headers
 else
   exec uvicorn auth_user_service.main:app \
       --host 0.0.0.0 --port 8000 \
-      --proxy-headers \
-      --forwarded-allow-ips="${TRUSTED_PROXY_IPS}"
+      --no-proxy-headers
 fi

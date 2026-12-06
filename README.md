@@ -134,8 +134,8 @@ All routes are prefixed with `API_PREFIX` (default `/user`).
 | google-api | POST | `/google-api/exchange/` | — | One-time auth code exchange for tokens (PKCE verified, GETDEL atomic) |
 | google-auth | GET | `/google-auth/oauth-callback/` | — | Google OAuth2 PKCE callback — exchange code, create/update user |
 | profile | GET | `/profile/get/me/` | JWT | Read own profile |
-| profile | PATCH | `/profile/update/me/` | JWT | Update own profile (`email`, `full_name`, `avatar` only — explicit allowlist) |
-| profile | PATCH | `/profile/me/password/` | JWT | Change own password (PASSWORD accounts only; revokes every session, the caller's included) |
+| profile | PATCH | `/profile/update/me/` | JWT | Update own profile (`email`, `full_name`, `avatar` only — explicit allowlist). An email change needs `current_password`; each attempt is throttled per account and per client IP (`429`) before the password is checked |
+| profile | PATCH | `/profile/me/password/` | JWT | Change own password (PASSWORD accounts only; revokes every session, the caller's included — see [Password change](#password-change) for what that means per token mode). Each attempt is throttled per account and per client IP (`429`) before `current_password` is checked |
 | profile | DELETE | `/profile/delete/me/` | JWT | Delete own account (cascades to the user's sessions, API keys, and rate-limit rows) |
 | api-keys | GET | `/profile/api-keys/verify` | X-API-Key | Validate key header, enforce rate limits, return key metadata |
 | api-keys | POST | `/profile/api-keys/` | JWT | Create API key — plaintext returned once, never stored. Optional `access_mode` (`read_only`/`read_write`) and `audiences` (introspection consumer ids) are fixed at issuance (§3.11–§3.12); `409` on an invalid/ineligible audience |
@@ -155,7 +155,7 @@ All routes are prefixed with `API_PREFIX` (default `/user`).
 | users | POST | `/users/new_user/` | superuser | Create user with password |
 | users | POST | `/users/signup/` | superuser | Register user (no password set) |
 | users | GET | `/users/get/{user_id}/` | superuser | Get user by ID |
-| users | PATCH | `/users/update/{user_id}/` | superuser | Update user (role/`is_active` changes run under the superuser-set lock: revoke sessions, bump the auth generation, enqueue revocation to the durable outbox, and — on deactivation — revoke the user's API keys; returns `200` with `auth_generation` + `revocation_enqueued`; `409 last_superuser_required` if it would remove the last active superuser; `403` on self-promotion) |
+| users | PATCH | `/users/update/{user_id}/` | superuser | Update user (role/`is_active` changes run under the superuser-set lock: revoke sessions, bump the auth generation, enqueue revocation to the durable outbox, and — on deactivation — revoke the user's API keys; returns `200` with `auth_generation` + `revocation_enqueued`; `409 last_superuser_required` if it would remove the last active superuser; `403` on self-promotion). An email or password change takes the user-row lock; `400 email_password_change_combined` when one request would change the email **and** set a password (an echoed unchanged email is accepted) |
 | users | DELETE | `/users/delete/{user_id}/` | superuser | Delete user (cascades to the user's sessions, API keys, and rate-limit rows; `409 last_superuser_required` if it would remove the last active superuser; self-deletion allowed subject to that rule) |
 | dashboard | GET | `/dashboard/users/activity/` | JWT | All-user activity stats (monthly) |
 | dashboard | GET | `/dashboard/users/activity/current/` | JWT | Own activity stats (monthly) |
@@ -616,6 +616,10 @@ Controls the fixed-window rate limits applied to the login and refresh-token end
 
 A startup warning is logged if the effective rate (requests ÷ window) exceeds 5 req/min for login or 20 req/min for refresh. When Redis is unavailable, behaviour falls back to `RATE_LIMIT_FAILURE_MODE`.
 
+The re-authentication throttle on `PATCH /profile/update/me/` (email change) and `PATCH /profile/me/password/` has fixed thresholds in this release, no setting: 5 attempts per account and 20 per client IP per 15 minutes, charged **before** `current_password` is checked (see [Password change](#password-change)).
+
+Every fixed-window counter — login (per email and per IP), refresh, Google code exchange, re-authentication, and the `/security` routes — is charged by one Redis Lua script that creates each key **with** its TTL before incrementing it, so no failure can leave a counter without an expiry (a permanent lockout under the older `INCR`-then-`EXPIRE` shape). The script runs by `EVAL`, which the maintained compose ACLs grant (`+eval`); `EVALSHA` and `SCRIPT` are not needed. Every limiter keys on the client address from [the one resolver](#running-behind-a-reverse-proxy-real-client-ip).
+
 ### API Key Rate Limiting
 
 | Variable | Required | Default | Description |
@@ -676,8 +680,8 @@ masquerading as production.
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
 | `API_BIND_IP` | `127.0.0.1` | Host IP Traefik binds port 9000 to. Set to `0.0.0.0` for LAN/public exposure |
-| `TRUSTED_PROXY_COUNT` | `1` | Number of trusted reverse-proxy hops in front of this service. Used to extract the real client IP from `X-Forwarded-For` (leftmost entry). Set to `0` to ignore XFF entirely (no proxy in front). |
-| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | CIDR(s) Uvicorn trusts as reverse-proxy source for `X-Forwarded-For` |
+| `TRUSTED_PROXY_COUNT` | `1` | Number of trusted reverse-proxy hops in front of this service. The real client is the `TRUSTED_PROXY_COUNT`-th `X-Forwarded-For` entry **from the right** (each proxy appends the peer it saw). Set to `0` to ignore the forwarded headers entirely (no proxy in front). |
+| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | CIDRs or IPs (comma-separated) of the proxies whose forwarded headers are trusted. The headers are read only when the **connecting peer** is inside one of them; any other peer is the client itself. Validated at startup; `*` is refused; empty means the default. Must describe the same proxy chain as `TRUSTED_PROXY_COUNT` |
 | `STRICT_PRODUCTION_MODE` | `false` | When `true`, enforce production-grade checks (e.g. secure cookies) even in non-production environments |
 
 ---
@@ -766,11 +770,26 @@ GET {API_PREFIX}/health/
 
 ### Running behind a reverse proxy (real client IP)
 
-Requires a coordinated three-layer setup:
+The client address that every rate limiter and log line uses comes from one place: the app's
+`TrustedProxyMiddleware` (`core/client_ip.py`), the outermost middleware. Uvicorn starts with
+`--no-proxy-headers`, so it never rewrites the address with a rule of its own. The **connecting
+peer decides trust**:
 
-1. **Traefik** — add `forwardedHeaders.trustedIPs` to each entrypoint in `traefik.yml` (strips client-supplied `X-Forwarded-For`, prevents IP spoofing).
-2. **Uvicorn** — the startup script reads `TRUSTED_PROXY_IPS` (default `172.16.0.0/12`) and passes it via `--proxy-headers --forwarded-allow-ips`. Never use `*`.
-3. **Application** — `_client_ip()` reads the leftmost `X-Forwarded-For` value, which is trustworthy only because layers 1 and 2 have been configured. Set `TRUSTED_PROXY_COUNT=0` in `auth.env` to bypass XFF entirely (no proxy in front of FastAPI).
+1. **Traefik** — add `forwardedHeaders.trustedIPs` to each entrypoint in `traefik.yml` (strips
+   client-supplied `X-Forwarded-For`, prevents IP spoofing at the edge).
+2. **Application** — `X-Forwarded-For` and `X-Forwarded-Proto` are read only when the TCP peer is
+   inside `TRUSTED_PROXY_IPS` (default `172.16.0.0/12`, every Docker bridge network). The client is
+   then the `TRUSTED_PROXY_COUNT`-th entry from the right; a shorter chain or an entry that is not
+   an IP falls back to the peer. Any other peer — a container on the API's network, or the image
+   run without its proxy — is the client itself, whatever headers it sends. `TRUSTED_PROXY_COUNT=0`
+   ignores the headers entirely (no proxy in front).
+
+`TRUSTED_PROXY_COUNT` and `TRUSTED_PROXY_IPS` must describe the same proxy chain. A proxy outside
+`172.16.0.0/12` must be added to `TRUSTED_PROXY_IPS`, or every client shares the proxy's address
+and its rate-limit budget. Where the proxy has a fixed address, narrowing `TRUSTED_PROXY_IPS` to it
+is stronger still. Uvicorn's own rule (the rightmost address outside the trusted range) is
+deliberately not used: a client whose own address is inside the trusted range, common on LANs,
+would be skipped as a proxy and a forged entry used instead.
 
 ### Content Security Policy and response headers (production only)
 
@@ -928,13 +947,19 @@ docker compose exec auth python -m auth_user_service.scripts.google_link_remedia
 
 For each reported account it bumps `auth_generation`, deletes the session rows, and enqueues the
 durable outbox effects (Redis blacklist of each access JTI, user-wide v2 `session-revoked` event
-for consumer caches) — exactly what a role change does. Access, refresh, and `jti-status` all
-fail afterwards, and the affected users sign in again with their password. A refresh needs the
-account's current session row, which is the row the report reads, so every *refreshable* session
-from the link is covered. An access token whose row a later password login replaced is already
-refused by `jti-status` and stays wire-valid for stateless validation only until its own expiry.
+for consumer caches) — exactly what a role change does. `jti-status` denies those sessions at
+once, and the affected users sign in again with their password. What else stops working at once
+depends on `TOKEN_MODE` (see [Revocation and token modes](#revocation-and-token-modes)): only
+`stateful` also refuses the issued access tokens immediately; in `hybrid` they stay valid until
+they expire, and in `stateless` the refresh tokens survive too.
 
-To stop relying on that evidence at all, revoke every session fleet-wide (everyone signs in again):
+`--scope reported` (the default) is a **lower bound**: it covers only the accounts the report
+finds, and the report misses an account whose Google evidence a later password login overwrote.
+An access token whose row a later password login replaced is already refused by `jti-status` and
+stays wire-valid for stateless validation only until its own expiry.
+
+`--scope all-sessions` is the only **full-fleet guarantee**: it revokes every session without
+relying on that evidence (everyone signs in again):
 
 ```bash
 docker compose exec auth python -m auth_user_service.scripts.google_link_remediation \
@@ -945,6 +970,25 @@ Each scope needs its own `--confirm` token; a mismatch exits `2` and touches not
 logs the actor, the reason, the scope, account ids and counts — never an email, `sub`, token, or
 JTI — and a repeat run finds nothing left to revoke.
 
+### Revocation and token modes
+
+Wherever this README says that a password change, an email change, a deletion, or the remediation
+"revokes every session", the database revocation is immediate and authoritative: `jti-status`
+denies the sessions at once, and consumers that follow it or the `session-revoked` event evict
+their caches. What the issuer itself still accepts until expiry depends on `TOKEN_MODE`:
+
+| `TOKEN_MODE` | Issued access token | Refresh token |
+| --- | --- | --- |
+| `stateful` | refused once the outbox worker writes the JTI blacklist | refused at once |
+| `hybrid` | **valid until it expires** (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 30) | refused at once |
+| `stateless` | **valid until it expires** | **valid until it expires** (the issuer tracks no session) |
+
+`stateful` is required for immediate revocation. In `hybrid` and `stateless`, a stolen access
+token outlives a password change, an email change, a deletion, and the remediation until its
+expiry. Even in `stateful`, the blacklist holds the access token of the account's **latest** login
+only: an account keeps one session row, and each login overwrites it, so an access token from an
+earlier login is not captured and stays valid at the issuer until it expires.
+
 ### Email change
 
 The email decides who can recover an account, so `PATCH /profile/update/me/` treats a change of it
@@ -953,14 +997,20 @@ as an identity change:
 - a PASSWORD account must send `current_password` with the new `email` (`400` when it is missing
   or wrong). The password is checked with constant work **before** the new address is looked up,
   so the `409` for an address in use only answers the account holder;
+- each `current_password` attempt is throttled, like the password change below (`429`);
 - a GOOGLE account cannot change its email (`403`): the address is Google's;
 - an applied change clears `email_verified`, bumps `auth_generation`, and revokes every session —
-  the caller's included — with the durable outbox effects. The client signs in again. The change
-  is logged as `event=profile.email_changed user_id=<id>` (never the address).
+  the caller's included — with the durable outbox effects (per token mode, see
+  [Revocation and token modes](#revocation-and-token-modes)). The client signs in again. The
+  change is logged as `event=profile.email_changed user_id=<id>` (never the address).
 
 An administrator's email change through `PATCH /users/update/{user_id}/` also clears
 `email_verified` and revokes, and its response reports `revocation_enqueued: true`. Re-sending the
-current address is not a change.
+current address is not a change. The email and the password never change in one request: an
+update that would change the email **and** set a password answers
+`400 email_password_change_combined` and applies nothing, for every actor and every target role.
+An email or password update takes the user-row lock and re-reads the row first, so the comparison
+and the `auth_generation` bump see concurrent changes.
 
 ### Password change
 
@@ -971,10 +1021,16 @@ Every write of an existing account's password goes through one service (`service
   decides, never a `provider` field in the request;
 - `PATCH /profile/me/password/` checks `current_password` with constant work (`400` when it is
   wrong, or when the new password equals it);
+- every `current_password` attempt — here and on the email change — is **pre-charged** to a
+  re-authentication throttle before the hash is computed: 5 attempts per account and 20 per client
+  IP per 15 minutes. Over either limit the route answers `429` and computes no hash. A verified
+  password resets the account's window; the IP window is never reset, so one user's wrong attempts
+  behind a shared NAT cannot lock everyone else out, and a success cannot reopen it. With Redis
+  down, the throttle follows `RATE_LIMIT_FAILURE_MODE` (`503` when it fails closed);
 - an applied change bumps `auth_generation` and revokes every session — the caller's included —
   with the durable outbox effects, in the same transaction as the new hash. The response stays
-  `200`. The refresh is refused at once, and the access token stops working once the revocation
-  propagates (stateful mode) or when it expires (hybrid mode); the client signs in again with the
+  `200`. What the issuer still accepts until expiry depends on `TOKEN_MODE` (see
+  [Revocation and token modes](#revocation-and-token-modes)); the client signs in again with the
   new password;
 - the change is logged as `event=password.changed user_id=<id> actor=self|admin` (never the
   password or the hash). An administrator's set also writes the privileged-action `edit` audit row,
@@ -985,7 +1041,9 @@ Every write of an existing account's password goes through one service (`service
 Self-service (`DELETE /profile/delete/me/`) and admin (`DELETE /users/delete/{user_id}/`) deletion
 run the same transaction: privileged-action audit row, [deletion tombstone](#deletion-tombstones),
 session revocation, and the durable outbox effects, then the `user.deleted` event. Every token
-minted for the deleted subject is revoked.
+minted for the deleted subject is revoked for `jti-status` and the consumers that follow it; the
+issuer itself honours an issued access token until expiry outside `stateful` (see
+[Revocation and token modes](#revocation-and-token-modes)).
 
 Only an **administrator** deleting **another** GOOGLE account also bans its Google identity: it
 records a row in `<prefix>_identity_block` keyed by the SHA-256 of `google:<sub>` (the `sub` itself

@@ -28,6 +28,7 @@ from auth_user_service.db_models.outbox import RevocationOutbox
 from auth_user_service.db_models.users import User, UserUpdateMe
 from auth_user_service.services.auth import AuthController
 from auth_user_service.services.password import IncorrectCurrentPassword
+from auth_user_service.services.reauth import ReauthGate
 from auth_user_service.services.revocation import (
     record_enqueued_metrics,
     revoke_and_enqueue_authorization_change,
@@ -65,16 +66,24 @@ class ProfileUpdateResult:
     email_changed: bool
 
 
-def _authorize_email_change(db_user: User, current_password: Optional[str]) -> None:
-    """Refuse an email change the account holder has not re-authenticated."""
+def _authorize_email_change(
+    db_user: User, current_password: Optional[str], reauth: ReauthGate
+) -> None:
+    """Refuse an email change the account holder has not re-authenticated.
+
+    The attempt is charged to the re-authentication throttle **before** the
+    hash is verified (S1B): over the limit, no hash is computed.
+    """
     if db_user.provider == AuthProviderType.GOOGLE:
         raise EmailChangeNotAllowed("email_change_not_allowed")
     if current_password is None:
         raise CurrentPasswordRequired("current_password_required")
+    reauth.charge()
     if not AuthController.verify_password_constant_work(
         current_password, db_user.hashed_password
     ):
         raise IncorrectCurrentPassword("incorrect_password")
+    reauth.succeeded()
 
 
 class ProfileController:
@@ -82,13 +91,18 @@ class ProfileController:
 
     @staticmethod
     def update_me(
-        session: Session, db_user: User, user_in: UserUpdateMe
+        session: Session,
+        db_user: User,
+        user_in: UserUpdateMe,
+        *,
+        reauth: ReauthGate,
     ) -> ProfileUpdateResult:
         """Apply an allowlisted self-service update, committing once.
 
-        Raises a :class:`ProfileUpdateError` subclass, or the password
-        service's :class:`IncorrectCurrentPassword`, when the email change is
-        refused; nothing is written in that case.
+        Raises a :class:`ProfileUpdateError` subclass, the password service's
+        :class:`IncorrectCurrentPassword`, or a
+        :class:`~auth_user_service.services.reauth.ReauthThrottleError` when
+        the email change is refused; nothing is written in that case.
         """
         # ``email`` is non-nullable, so an explicit null means "unchanged".
         user_data = {
@@ -100,7 +114,7 @@ class ProfileController:
         email_changed = False
         if new_email is not None and new_email != db_user.email:
             email_changed = True
-            _authorize_email_change(db_user, user_in.current_password)
+            _authorize_email_change(db_user, user_in.current_password, reauth)
             holder = UserController.get_user_by_email(session=session, email=new_email)
             if holder is not None and holder.id != db_user.id:
                 raise EmailAlreadyInUse("email_in_use")

@@ -548,6 +548,7 @@ Dev-mode Vault UI. Log in with `VAULT_DEV_TOKEN` from `.env`. Use it to inspect 
 | `REFRESH_RATE_LIMIT_REQUESTS` | auth.env | Max refresh rotations per window per user (default: 10) |
 | `REFRESH_RATE_LIMIT_WINDOW_MINUTES` | auth.env | Refresh rate-limit window in minutes (default: 5) |
 | `TRUSTED_PROXY_COUNT` | auth.env | Trusted proxy hops for real client IP extraction (default: 1). Set to `0` if no proxy in front. |
+| `TRUSTED_PROXY_IPS` | auth.env | Peers whose forwarded headers are trusted (default: `172.16.0.0/12`); any other peer is the client. Same chain as `TRUSTED_PROXY_COUNT`; `*` is refused. |
 
 ### `api.env` — consumer service
 

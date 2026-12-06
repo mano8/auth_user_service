@@ -60,6 +60,10 @@ _RUNTIME_KEY_PREFIXES = [
     "security:audit_log:",
     "security:audit_purge:",
     "security:api_key_purge:",
+    # S1B re-authentication throttle (per actor and per IP): covered by the
+    # existing ``~security:*`` pattern, so no ACL change was needed.
+    "security:reauth:actor:",
+    "security:reauth:ip:",
 ]
 
 

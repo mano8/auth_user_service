@@ -238,6 +238,7 @@ histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))
 | `REFRESH_RATE_LIMIT_REQUESTS` | Default: 10 — max refresh rotations per window per user |
 | `REFRESH_RATE_LIMIT_WINDOW_MINUTES` | Default: 5 — refresh rate-limit window in minutes |
 | `TRUSTED_PROXY_COUNT` | Default `1` — trusted proxy hops for real client IP extraction. Set to `0` if no proxy. |
+| `TRUSTED_PROXY_IPS` | Default `172.16.0.0/12` — forwarded headers are read only from a peer in these networks; any other peer is the client. Same chain as `TRUSTED_PROXY_COUNT`; `*` is refused. |
 | `METRICS_ENABLED` | `true` — exposes `/user/metrics` for Prometheus to scrape |
 | `AUTH_SERVICE_ROLE` | `issuer` — this service signs tokens |
 | `TOKEN_ISSUER` | `iss` claim (`https://auth.example.com`); identical in every consumer. Required when `TOKEN_STRICT_VALIDATION=true` |

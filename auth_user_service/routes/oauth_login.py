@@ -23,6 +23,7 @@ from auth_user_service.core.client import (
     ExchangeRateLimiter,
     OAuthSessionStore,
 )
+from auth_user_service.core.client_ip import resolve_client_ip
 from auth_user_service.core.config import settings
 from auth_user_service.core.deps import get_redis_client
 from auth_user_service.services.auth import AuthController
@@ -268,7 +269,7 @@ async def exchange_auth_code(
     Rate-limited to 10 requests/minute per client IP to prevent Redis
     amplification from probe traffic.
     """
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = resolve_client_ip(request)
 
     redis = get_redis_client()
     if redis is None:

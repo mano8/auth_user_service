@@ -5,6 +5,8 @@ from datetime import timedelta
 from unittest.mock import MagicMock
 
 
+import pytest
+
 from auth_user_service.core.client import (
     AuthCodeStore,
     ExchangeRateLimiter,
@@ -15,10 +17,107 @@ from auth_user_service.core.client import (
     RedisRateLimiter,
     RedisRefreshStore,
     RedisSessionManager,
+    ReauthRateLimiter,
     RefreshRateLimiter,
     SuperuserProbeRateLimiter,
+    _INCR_WITH_TTL_SCRIPT,
+    incr_with_ttl,
 )
 from auth_sdk_m8.schemas.base import Period
+
+
+def _charged_ttl(mock_redis: MagicMock) -> int:
+    """The TTL (seconds) the last single-key ``incr_with_ttl`` call charged."""
+    args = mock_redis.eval.call_args[0]
+    assert args[0] == _INCR_WITH_TTL_SCRIPT
+    assert args[1] == 1
+    return int(args[3]) // 1000
+
+
+class TestIncrWithTtl:
+    """The one atomic counter primitive (S1B, N47)."""
+
+    def test_one_eval_call_charges_every_key_with_its_ttl(self):
+        redis = MagicMock()
+        redis.eval.return_value = [3, 7]
+        counts = incr_with_ttl(redis, [("a", 900), ("b", 60)])
+        assert counts == [3, 7]
+        redis.eval.assert_called_once_with(
+            _INCR_WITH_TTL_SCRIPT, 2, "a", "b", "900000", "60000"
+        )
+        redis.incr.assert_not_called()
+        redis.expire.assert_not_called()
+
+    def test_script_sets_the_ttl_before_incrementing(self):
+        """``SET … PX … NX`` precedes ``INCR``: a key never exists without TTL."""
+        set_at = _INCR_WITH_TTL_SCRIPT.index("'SET', key, '0', 'PX', ttl_ms, 'NX'")
+        heal_at = _INCR_WITH_TTL_SCRIPT.index("'PEXPIRE', key, ttl_ms")
+        incr_at = _INCR_WITH_TTL_SCRIPT.index("'INCR', key")
+        assert set_at < heal_at < incr_at
+
+    def test_byte_counts_are_returned_as_ints(self):
+        redis = MagicMock()
+        redis.eval.return_value = [b"2"]
+        assert incr_with_ttl(redis, [("a", 1)]) == [2]
+
+    def test_no_key_is_refused(self):
+        with pytest.raises(ValueError):
+            incr_with_ttl(MagicMock(), [])
+
+    @pytest.mark.parametrize("ttl", [0, -5])
+    def test_non_positive_ttl_is_refused(self, ttl):
+        redis = MagicMock()
+        with pytest.raises(ValueError):
+            incr_with_ttl(redis, [("a", ttl)])
+        redis.eval.assert_not_called()
+
+    def test_short_reply_is_an_error(self):
+        redis = MagicMock()
+        redis.eval.return_value = [1]
+        with pytest.raises(RuntimeError):
+            incr_with_ttl(redis, [("a", 1), ("b", 1)])
+
+
+class TestReauthRateLimiter:
+    """Per-actor and per-IP pre-charge for ``current_password`` checks (S1B)."""
+
+    def setup_method(self):
+        self.mock_redis = MagicMock()
+        self.limiter = ReauthRateLimiter(self.mock_redis)
+
+    def test_frozen_thresholds(self):
+        assert ReauthRateLimiter.ACTOR_MAX_REQUESTS == 5
+        assert ReauthRateLimiter.IP_MAX_REQUESTS == 20
+        assert ReauthRateLimiter.WINDOW_SECONDS == 900
+
+    def test_charges_actor_and_ip_in_one_call(self):
+        self.mock_redis.eval.return_value = [1, 1]
+        assert self.limiter.charge("u1", "203.0.113.5") is True
+        args = self.mock_redis.eval.call_args[0]
+        assert args[1:] == (
+            2,
+            "security:reauth:actor:u1",
+            "security:reauth:ip:203.0.113.5",
+            "900000",
+            "900000",
+        )
+
+    @pytest.mark.parametrize(
+        "counts,allowed",
+        [([5, 20], True), ([6, 1], False), ([1, 21], False), ([6, 21], False)],
+    )
+    def test_either_window_refuses(self, counts, allowed):
+        self.mock_redis.eval.return_value = counts
+        assert self.limiter.charge("u1", "203.0.113.5") is allowed
+
+    def test_ip_key_strips_control_chars_and_is_capped(self):
+        key = self.limiter._ip_key("1.2.3.4\r\n" + "a" * 100)
+        assert "\n" not in key and "\r" not in key
+        assert len(key) == len(ReauthRateLimiter.IP_PREFIX) + 45
+
+    def test_reset_clears_only_the_actor_counter(self):
+        self.limiter.reset_actor("u1")
+        self.mock_redis.delete.assert_called_once_with("security:reauth:actor:u1")
 
 
 class TestRedisRateLimiterKey:
@@ -336,25 +435,24 @@ class TestExchangeRateLimiter:
         assert key == "exchange:attempts:192.168.1.1"
 
     def test_is_allowed_first_attempt_sets_expiry(self):
-        self.mock_redis.incr.return_value = 1
+        self.mock_redis.eval.return_value = [1]
         result = self.limiter.is_allowed("192.168.1.1")
         assert result is True
-        self.mock_redis.expire.assert_called_once()
-        _, ttl = self.mock_redis.expire.call_args[0]
-        assert ttl == 60
+        assert _charged_ttl(self.mock_redis) == 60
 
     def test_is_allowed_within_max_attempts(self):
-        self.mock_redis.incr.return_value = 10
+        self.mock_redis.eval.return_value = [10]
         assert self.limiter.is_allowed("192.168.1.1") is True
 
     def test_is_allowed_exceeds_max_attempts(self):
-        self.mock_redis.incr.return_value = 11
+        self.mock_redis.eval.return_value = [11]
         assert self.limiter.is_allowed("192.168.1.1") is False
 
-    def test_is_allowed_subsequent_no_expire(self):
-        self.mock_redis.incr.return_value = 3
+    def test_is_allowed_never_issues_a_separate_expire(self):
+        self.mock_redis.eval.return_value = [3]
         self.limiter.is_allowed("192.168.1.1")
         self.mock_redis.expire.assert_not_called()
+        self.mock_redis.incr.assert_not_called()
 
     def test_key_strips_control_chars(self):
         key = self.limiter._key("127.0.0.1\ninjection")
@@ -375,18 +473,17 @@ class TestExchangeRateLimiter:
         limiter = ExchangeRateLimiter(
             self.mock_redis, max_requests=3, window_seconds=30
         )
-        self.mock_redis.incr.return_value = 1
+        self.mock_redis.eval.return_value = [1]
         limiter.is_allowed("1.2.3.4")
-        _, ttl = self.mock_redis.expire.call_args[0]
-        assert ttl == 30
+        assert _charged_ttl(self.mock_redis) == 30
 
     def test_custom_blocks_at_correct_count(self):
         limiter = ExchangeRateLimiter(
             self.mock_redis, max_requests=3, window_seconds=30
         )
-        self.mock_redis.incr.return_value = 3
+        self.mock_redis.eval.return_value = [3]
         assert limiter.is_allowed("1.2.3.4") is True
-        self.mock_redis.incr.return_value = 4
+        self.mock_redis.eval.return_value = [4]
         assert limiter.is_allowed("1.2.3.4") is False
 
 
@@ -400,27 +497,26 @@ class TestLoginRateLimiter:
         assert key == "login:attempts:user@example.com"
 
     def test_is_allowed_first_attempt_sets_expiry(self):
-        self.mock_redis.incr.return_value = 1
+        self.mock_redis.eval.return_value = [1]
 
         result = self.limiter.is_allowed("user@example.com")
 
         assert result is True
-        self.mock_redis.expire.assert_called_once()
-        _, ttl = self.mock_redis.expire.call_args[0]
-        assert ttl == 900
+        assert _charged_ttl(self.mock_redis) == 900
 
     def test_is_allowed_within_max_attempts(self):
-        self.mock_redis.incr.return_value = 5
+        self.mock_redis.eval.return_value = [5]
         assert self.limiter.is_allowed("user@example.com") is True
 
     def test_is_allowed_exceeds_max_attempts(self):
-        self.mock_redis.incr.return_value = 6
+        self.mock_redis.eval.return_value = [6]
         assert self.limiter.is_allowed("user@example.com") is False
 
-    def test_is_allowed_subsequent_no_expire(self):
-        self.mock_redis.incr.return_value = 3
+    def test_is_allowed_never_issues_a_separate_expire(self):
+        self.mock_redis.eval.return_value = [3]
         self.limiter.is_allowed("user@example.com")
         self.mock_redis.expire.assert_not_called()
+        self.mock_redis.incr.assert_not_called()
 
     def test_reset_deletes_key(self):
         self.limiter.reset("user@example.com")
@@ -436,16 +532,15 @@ class TestLoginRateLimiter:
     def test_custom_params_used_for_expiry(self):
         """Constructor max_requests/window_seconds override class defaults."""
         limiter = LoginRateLimiter(self.mock_redis, max_requests=3, window_seconds=60)
-        self.mock_redis.incr.return_value = 1
+        self.mock_redis.eval.return_value = [1]
         limiter.is_allowed("user@example.com")
-        _, ttl = self.mock_redis.expire.call_args[0]
-        assert ttl == 60
+        assert _charged_ttl(self.mock_redis) == 60
 
     def test_custom_max_requests_blocks_at_correct_count(self):
         limiter = LoginRateLimiter(self.mock_redis, max_requests=3, window_seconds=60)
-        self.mock_redis.incr.return_value = 3
+        self.mock_redis.eval.return_value = [3]
         assert limiter.is_allowed("user@example.com") is True
-        self.mock_redis.incr.return_value = 4
+        self.mock_redis.eval.return_value = [4]
         assert limiter.is_allowed("user@example.com") is False
 
 
@@ -458,24 +553,23 @@ class TestLoginIpRateLimiter:
         assert self.limiter._key("192.168.1.1") == "login:ip:192.168.1.1"
 
     def test_is_allowed_first_attempt_sets_expiry(self):
-        self.mock_redis.incr.return_value = 1
+        self.mock_redis.eval.return_value = [1]
         assert self.limiter.is_allowed("192.168.1.1") is True
-        self.mock_redis.expire.assert_called_once()
-        _, ttl = self.mock_redis.expire.call_args[0]
-        assert ttl == 900
+        assert _charged_ttl(self.mock_redis) == 900
 
     def test_is_allowed_within_max_attempts(self):
-        self.mock_redis.incr.return_value = 50
+        self.mock_redis.eval.return_value = [50]
         assert self.limiter.is_allowed("192.168.1.1") is True
 
     def test_is_allowed_exceeds_max_attempts(self):
-        self.mock_redis.incr.return_value = 51
+        self.mock_redis.eval.return_value = [51]
         assert self.limiter.is_allowed("192.168.1.1") is False
 
-    def test_is_allowed_subsequent_no_expire(self):
-        self.mock_redis.incr.return_value = 3
+    def test_is_allowed_never_issues_a_separate_expire(self):
+        self.mock_redis.eval.return_value = [3]
         self.limiter.is_allowed("192.168.1.1")
         self.mock_redis.expire.assert_not_called()
+        self.mock_redis.incr.assert_not_called()
 
     def test_key_strips_control_chars(self):
         assert "\n" not in self.limiter._key("127.0.0.1\ninjection")
@@ -496,9 +590,9 @@ class TestLoginIpRateLimiter:
 
     def test_custom_max_requests_blocks_at_correct_count(self):
         limiter = LoginIpRateLimiter(self.mock_redis, max_requests=3, window_seconds=60)
-        self.mock_redis.incr.return_value = 3
+        self.mock_redis.eval.return_value = [3]
         assert limiter.is_allowed("1.2.3.4") is True
-        self.mock_redis.incr.return_value = 4
+        self.mock_redis.eval.return_value = [4]
         assert limiter.is_allowed("1.2.3.4") is False
 
 
@@ -513,25 +607,27 @@ class TestRefreshRateLimiter:
         assert key == f"refresh:attempts:{self.user_id}"
 
     def test_is_allowed_first_attempt_sets_expiry(self):
-        self.mock_redis.incr.return_value = 1
+        self.mock_redis.eval.return_value = [1]
         result = self.limiter.is_allowed(self.user_id)
         assert result is True
-        self.mock_redis.expire.assert_called_once_with(
-            f"refresh:attempts:{self.user_id}", 300
+        assert (
+            self.mock_redis.eval.call_args[0][2] == f"refresh:attempts:{self.user_id}"
         )
+        assert _charged_ttl(self.mock_redis) == 300
 
     def test_is_allowed_within_max_attempts(self):
-        self.mock_redis.incr.return_value = 10
+        self.mock_redis.eval.return_value = [10]
         assert self.limiter.is_allowed(self.user_id) is True
 
     def test_is_allowed_exceeds_max_attempts(self):
-        self.mock_redis.incr.return_value = 11
+        self.mock_redis.eval.return_value = [11]
         assert self.limiter.is_allowed(self.user_id) is False
 
-    def test_is_allowed_subsequent_no_expire(self):
-        self.mock_redis.incr.return_value = 3
+    def test_is_allowed_never_issues_a_separate_expire(self):
+        self.mock_redis.eval.return_value = [3]
         self.limiter.is_allowed(self.user_id)
         self.mock_redis.expire.assert_not_called()
+        self.mock_redis.incr.assert_not_called()
 
     def test_constants(self):
         assert RefreshRateLimiter.DEFAULT_MAX_REQUESTS == 10
@@ -541,16 +637,15 @@ class TestRefreshRateLimiter:
     def test_custom_params_used_for_expiry(self):
         """Constructor max_requests/window_seconds override class defaults."""
         limiter = RefreshRateLimiter(self.mock_redis, max_requests=3, window_seconds=60)
-        self.mock_redis.incr.return_value = 1
+        self.mock_redis.eval.return_value = [1]
         limiter.is_allowed(self.user_id)
-        _, ttl = self.mock_redis.expire.call_args[0]
-        assert ttl == 60
+        assert _charged_ttl(self.mock_redis) == 60
 
     def test_custom_max_requests_blocks_at_correct_count(self):
         limiter = RefreshRateLimiter(self.mock_redis, max_requests=3, window_seconds=60)
-        self.mock_redis.incr.return_value = 3
+        self.mock_redis.eval.return_value = [3]
         assert limiter.is_allowed(self.user_id) is True
-        self.mock_redis.incr.return_value = 4
+        self.mock_redis.eval.return_value = [4]
         assert limiter.is_allowed(self.user_id) is False
 
 
@@ -565,25 +660,28 @@ class TestSuperuserProbeRateLimiter:
         assert key == f"security:superuser_probe:{self.user_id}"
 
     def test_is_allowed_first_attempt_sets_expiry(self):
-        self.mock_redis.incr.return_value = 1
+        self.mock_redis.eval.return_value = [1]
         result = self.limiter.is_allowed(self.user_id)
         assert result is True
-        self.mock_redis.expire.assert_called_once_with(
-            f"security:superuser_probe:{self.user_id}", 60
+        assert (
+            self.mock_redis.eval.call_args[0][2]
+            == f"security:superuser_probe:{self.user_id}"
         )
+        assert _charged_ttl(self.mock_redis) == 60
 
     def test_is_allowed_within_max_attempts(self):
-        self.mock_redis.incr.return_value = 30
+        self.mock_redis.eval.return_value = [30]
         assert self.limiter.is_allowed(self.user_id) is True
 
     def test_is_allowed_exceeds_max_attempts(self):
-        self.mock_redis.incr.return_value = 31
+        self.mock_redis.eval.return_value = [31]
         assert self.limiter.is_allowed(self.user_id) is False
 
-    def test_is_allowed_subsequent_no_expire(self):
-        self.mock_redis.incr.return_value = 3
+    def test_is_allowed_never_issues_a_separate_expire(self):
+        self.mock_redis.eval.return_value = [3]
         self.limiter.is_allowed(self.user_id)
         self.mock_redis.expire.assert_not_called()
+        self.mock_redis.incr.assert_not_called()
 
     def test_constants(self):
         assert SuperuserProbeRateLimiter.DEFAULT_MAX_REQUESTS == 30
@@ -594,18 +692,17 @@ class TestSuperuserProbeRateLimiter:
         limiter = SuperuserProbeRateLimiter(
             self.mock_redis, max_requests=3, window_seconds=10
         )
-        self.mock_redis.incr.return_value = 1
+        self.mock_redis.eval.return_value = [1]
         limiter.is_allowed(self.user_id)
-        _, ttl = self.mock_redis.expire.call_args[0]
-        assert ttl == 10
+        assert _charged_ttl(self.mock_redis) == 10
 
     def test_custom_max_requests_blocks_at_correct_count(self):
         limiter = SuperuserProbeRateLimiter(
             self.mock_redis, max_requests=3, window_seconds=10
         )
-        self.mock_redis.incr.return_value = 3
+        self.mock_redis.eval.return_value = [3]
         assert limiter.is_allowed(self.user_id) is True
-        self.mock_redis.incr.return_value = 4
+        self.mock_redis.eval.return_value = [4]
         assert limiter.is_allowed(self.user_id) is False
 
 

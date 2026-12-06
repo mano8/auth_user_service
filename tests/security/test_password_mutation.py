@@ -44,6 +44,7 @@ from auth_user_service.services.password import (
 )
 from auth_user_service.services.role_admin import change_user_authorization
 from tests.conftest import TEST_PASSWORD
+from tests.security._reauth import RecordingGate
 
 pytestmark = pytest.mark.security
 
@@ -107,6 +108,7 @@ def test_change_revokes_every_session_including_the_callers(
             sample_user,
             current_password=TEST_PASSWORD,
             new_password=_NEW_PASSWORD,
+            reauth=RecordingGate(),
         )
 
     assert result.auth_generation == generation + 1
@@ -129,6 +131,7 @@ def test_old_password_no_longer_authenticates(db_session, sample_user) -> None:
         sample_user,
         current_password=TEST_PASSWORD,
         new_password=_NEW_PASSWORD,
+        reauth=RecordingGate(),
     )
 
     assert (
@@ -160,7 +163,11 @@ def test_refused_change_writes_nothing(
 
     with pytest.raises(error):
         PasswordController.change_own_password(
-            db_session, sample_user, current_password=current, new_password=new
+            db_session,
+            sample_user,
+            current_password=current,
+            new_password=new,
+            reauth=RecordingGate(),
         )
 
     db_session.refresh(sample_user)
@@ -179,6 +186,7 @@ def test_google_account_has_no_password_to_change(db_session, google_user) -> No
             google_user,
             current_password=TEST_PASSWORD,
             new_password=_NEW_PASSWORD,
+            reauth=RecordingGate(),
         )
 
     db_session.refresh(google_user)
@@ -209,6 +217,7 @@ def test_password_account_without_a_hash_is_refused(db_session) -> None:
             user,
             current_password=TEST_PASSWORD,
             new_password=_NEW_PASSWORD,
+            reauth=RecordingGate(),
         )
     db_session.refresh(user)
     assert user.hashed_password is None
@@ -254,6 +263,11 @@ def test_admin_set_revokes_and_is_audited(
 def test_admin_set_bumps_once_with_other_transitions(
     db_session, sample_user, superuser
 ) -> None:
+    """A password set with a role change is one transition, one bump.
+
+    An email change with a password is no longer such a pair: it is refused
+    (S1B, ``tests/security/test_combined_credential_change.py``).
+    """
     generation = sample_user.auth_generation
 
     result = change_user_authorization(
@@ -261,13 +275,11 @@ def test_admin_set_bumps_once_with_other_transitions(
         actor_id=superuser.id,
         actor_role=RoleType.SUPERADMIN,
         db_user=sample_user,
-        user_in=UserUpdate(
-            password=_NEW_PASSWORD,
-            email=f"moved_{uuid.uuid4().hex[:10]}@example.com",
-        ),
+        user_in=UserUpdate(password=_NEW_PASSWORD, role=RoleType.ADMIN),
     )
 
     assert result.auth_generation == generation + 1
+    assert result.user.role == RoleType.ADMIN
 
 
 @pytest.mark.parametrize("claimed", [None, AuthProviderType.PASSWORD])

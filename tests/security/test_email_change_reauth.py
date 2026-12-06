@@ -29,6 +29,7 @@ from auth_user_service.services.profile import (
 )
 from auth_user_service.services.role_admin import change_user_authorization
 from tests.conftest import TEST_PASSWORD
+from tests.security._reauth import RecordingGate
 
 pytestmark = pytest.mark.security
 
@@ -81,6 +82,7 @@ def test_password_account_change_clears_verification_and_revokes(
             db_session,
             sample_user,
             UserUpdateMe(email=new_email, current_password=TEST_PASSWORD),
+            reauth=RecordingGate(),
         )
 
     assert result.email_changed is True
@@ -108,6 +110,7 @@ def test_password_account_without_the_password_changes_nothing(
             db_session,
             sample_user,
             UserUpdateMe(email=_new_email(), current_password=password),
+            reauth=RecordingGate(),
         )
 
     db_session.refresh(sample_user)
@@ -126,6 +129,7 @@ def test_google_account_cannot_squat_an_address(db_session, google_user) -> None
             db_session,
             google_user,
             UserUpdateMe(email=_new_email(), current_password=TEST_PASSWORD),
+            reauth=RecordingGate(),
         )
     db_session.refresh(google_user)
     assert google_user.email == email
@@ -137,6 +141,7 @@ def test_address_in_use_is_refused(db_session, sample_user, superuser) -> None:
             db_session,
             sample_user,
             UserUpdateMe(email=superuser.email, current_password=TEST_PASSWORD),
+            reauth=RecordingGate(),
         )
 
 
@@ -161,6 +166,7 @@ def test_password_account_without_a_hash_is_refused(db_session) -> None:
             db_session,
             user,
             UserUpdateMe(email=_new_email(), current_password=TEST_PASSWORD),
+            reauth=RecordingGate(),
         )
 
 

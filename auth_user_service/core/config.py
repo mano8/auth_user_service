@@ -25,6 +25,11 @@ from auth_sdk_m8.observability.settings import ObservabilitySettingsMixin
 from auth_sdk_m8.schemas.auth import ASYMMETRIC_ALGORITHMS
 from auth_sdk_m8.security.consumer_auth import MAX_DIGESTS_PER_CLIENT
 from auth_user_service.core.key_ids import derive_kid, public_key_kind
+from auth_user_service.core.trusted_proxies import (
+    DEFAULT_TRUSTED_PROXY_IPS,
+    IPNetwork,
+    parse_trusted_proxy_networks,
+)
 # pylint: disable=invalid-name, import-outside-toplevel
 
 _logger = logging.getLogger(__name__)
@@ -150,6 +155,30 @@ class Settings(ObservabilitySettingsMixin, CommonSettings):
         if v < 0:
             raise ValueError("TRUSTED_PROXY_COUNT must be >= 0")
         return v
+
+    # Addresses (CIDRs or single IPs, comma-separated) of the reverse proxies
+    # whose forwarded headers are trusted (S1B, N54/N120). The **raw TCP peer**
+    # decides: X-Forwarded-For / X-Forwarded-Proto are read only when the
+    # connecting peer is inside one of these networks; any other peer is the
+    # client itself. The default is the start script's former uvicorn
+    # ``--forwarded-allow-ips`` default, and an empty value keeps meaning that
+    # default. ``*`` is refused: it would let any peer choose its own address.
+    # TRUSTED_PROXY_COUNT and TRUSTED_PROXY_IPS must describe the same chain.
+    TRUSTED_PROXY_IPS: str = DEFAULT_TRUSTED_PROXY_IPS
+
+    @field_validator("TRUSTED_PROXY_IPS", mode="before")
+    @classmethod
+    def _validate_trusted_proxy_ips(cls, v: object) -> str:
+        if v is None:
+            return DEFAULT_TRUSTED_PROXY_IPS
+        if not isinstance(v, str):
+            raise ValueError("TRUSTED_PROXY_IPS must be a comma-separated string")
+        return ",".join(str(n) for n in parse_trusted_proxy_networks(v))
+
+    @property
+    def trusted_proxy_networks(self) -> tuple[IPNetwork, ...]:
+        """The parsed :attr:`TRUSTED_PROXY_IPS` networks."""
+        return parse_trusted_proxy_networks(self.TRUSTED_PROXY_IPS)
 
     # Coarse per-source-IP login cap, shared across all accounts. Catches a
     # credential-spray that rotates the username every attempt (which evades

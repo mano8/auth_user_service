@@ -34,6 +34,7 @@ from auth_sdk_m8.schemas.base import AuthProviderType
 from auth_user_service.core.security import SecurityHelper
 from auth_user_service.db_models.users import User
 from auth_user_service.services.auth import AuthController
+from auth_user_service.services.reauth import ReauthGate
 from auth_user_service.services.revocation import (
     record_enqueued_metrics,
     revoke_and_enqueue_authorization_change,
@@ -107,19 +108,24 @@ class PasswordController:
         *,
         current_password: str,
         new_password: str,
+        reauth: ReauthGate,
     ) -> PasswordChangeResult:
         """Replace the caller's password and revoke every session, committing once.
 
         The current password is checked with constant work (the same check as
-        login) after the provider check. Raises a
-        :class:`PasswordMutationError` subclass when refused; nothing is
-        written in that case.
+        login) after the provider check, and the attempt is charged to the
+        re-authentication throttle before that hash (S1B). Raises a
+        :class:`PasswordMutationError` subclass, or a
+        :class:`~auth_user_service.services.reauth.ReauthThrottleError`, when
+        refused; nothing is written in that case.
         """
         ensure_password_account(db_user)
+        reauth.charge()
         if not AuthController.verify_password_constant_work(
             current_password, db_user.hashed_password
         ):
             raise IncorrectCurrentPassword("incorrect_password")
+        reauth.succeeded()
         if current_password == new_password:
             raise PasswordUnchanged("password_unchanged")
 

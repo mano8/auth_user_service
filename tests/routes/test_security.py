@@ -44,13 +44,13 @@ def _principal(role: RoleType, *, is_superuser: bool) -> MagicMock:
 class TestSuperuserProbe:
     def test_returns_only_authorized_true(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         result = superuser_probe(redis=redis, current_user=_user())
         assert result == {"authorized": True}
 
     def test_response_has_no_extra_keys(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         result = superuser_probe(redis=redis, current_user=_user())
         assert set(result.keys()) == {"authorized"}
 
@@ -58,13 +58,13 @@ class TestSuperuserProbe:
 class TestEnforceProbeRateLimit:
     def test_allows_within_limit(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         _enforce_probe_rate_limit(redis, "user-1")
-        redis.expire.assert_called_once()
+        redis.eval.assert_called_once()
 
     def test_rejects_over_limit_with_429(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 31
+        redis.eval.return_value = [31]
         with pytest.raises(HTTPException) as exc_info:
             _enforce_probe_rate_limit(redis, "user-1")
         assert exc_info.value.status_code == 429
@@ -93,10 +93,10 @@ class TestEnforceProbeRateLimit:
 
     def test_keys_by_user_id_not_shared_across_users(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         _enforce_probe_rate_limit(redis, "user-a")
         _enforce_probe_rate_limit(redis, "user-b")
-        called_keys = {call.args[0] for call in redis.incr.call_args_list}
+        called_keys = {call.args[2] for call in redis.eval.call_args_list}
         assert called_keys == {
             "security:superuser_probe:user-a",
             "security:superuser_probe:user-b",
@@ -142,13 +142,13 @@ class TestRouterRegistration:
 class TestEnforceAuditLogRateLimit:
     def test_allows_within_limit(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         _enforce_audit_log_rate_limit(redis, "user-1")
-        redis.expire.assert_called_once()
+        redis.eval.assert_called_once()
 
     def test_rejects_over_limit_with_429(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 31
+        redis.eval.return_value = [31]
         with pytest.raises(HTTPException) as exc_info:
             _enforce_audit_log_rate_limit(redis, "user-1")
         assert exc_info.value.status_code == 429
@@ -169,10 +169,10 @@ class TestEnforceAuditLogRateLimit:
 
     def test_keys_by_user_id_not_shared_across_users(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         _enforce_audit_log_rate_limit(redis, "user-a")
         _enforce_audit_log_rate_limit(redis, "user-b")
-        called_keys = {call.args[0] for call in redis.incr.call_args_list}
+        called_keys = {call.args[2] for call in redis.eval.call_args_list}
         assert called_keys == {
             "security:audit_log:user-a",
             "security:audit_log:user-b",
@@ -222,7 +222,7 @@ class TestReadAuditLog:
         db_session.commit()
 
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         viewer = _principal(RoleType.SUPERADMIN, is_superuser=True)
         result = read_audit_log(session=db_session, redis=redis, current_user=viewer)
 
@@ -248,7 +248,7 @@ class TestReadAuditLog:
         db_session.commit()
 
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         admin_viewer = _principal(RoleType.ADMIN, is_superuser=False)
         result = read_audit_log(
             session=db_session, redis=redis, current_user=admin_viewer
@@ -279,7 +279,7 @@ class TestReadAuditLog:
         db_session.commit()
 
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         result = read_audit_log(
             session=db_session, redis=redis, current_user=admin_viewer
         )
@@ -289,7 +289,7 @@ class TestReadAuditLog:
 
     def test_enforces_rate_limit(self, db_session) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 31
+        redis.eval.return_value = [31]
         viewer = _principal(RoleType.SUPERADMIN, is_superuser=True)
         with pytest.raises(HTTPException) as exc_info:
             read_audit_log(session=db_session, redis=redis, current_user=viewer)
@@ -312,7 +312,7 @@ class TestPurgeAuditLogRoute:
     def test_superadmin_purge_removes_only_expired_rows(self, db_session) -> None:
         actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
 
         result = purge_audit_log(
             session=db_session,
@@ -327,7 +327,7 @@ class TestPurgeAuditLogRoute:
     def test_window_below_floor_returns_400(self, db_session) -> None:
         actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
 
         with pytest.raises(HTTPException) as exc_info:
             purge_audit_log(
@@ -341,7 +341,7 @@ class TestPurgeAuditLogRoute:
     def test_enforces_rate_limit(self, db_session) -> None:
         actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
         redis = MagicMock()
-        redis.incr.return_value = 11
+        redis.eval.return_value = [11]
 
         with pytest.raises(HTTPException) as exc_info:
             purge_audit_log(
@@ -356,23 +356,23 @@ class TestPurgeAuditLogRoute:
 class TestEnforceAuditPurgeRateLimit:
     def test_allows_within_limit(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         _enforce_audit_purge_rate_limit(redis, "user-1")
-        redis.expire.assert_called_once()
+        redis.eval.assert_called_once()
 
     def test_rejects_over_limit_with_429(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 11
+        redis.eval.return_value = [11]
         with pytest.raises(HTTPException) as exc_info:
             _enforce_audit_purge_rate_limit(redis, "user-1")
         assert exc_info.value.status_code == 429
 
     def test_keys_by_user_id_not_shared_across_users(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         _enforce_audit_purge_rate_limit(redis, "user-a")
         _enforce_audit_purge_rate_limit(redis, "user-b")
-        called_keys = {call.args[0] for call in redis.incr.call_args_list}
+        called_keys = {call.args[2] for call in redis.eval.call_args_list}
         assert called_keys == {
             "security:audit_purge:user-a",
             "security:audit_purge:user-b",
@@ -445,7 +445,7 @@ class TestPurgeApiKeysRoute:
 
         actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
 
         result = purge_api_keys(
             session=db_session,
@@ -460,7 +460,7 @@ class TestPurgeApiKeysRoute:
     def test_window_below_floor_returns_400(self, db_session) -> None:
         actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
 
         with pytest.raises(HTTPException) as exc_info:
             purge_api_keys(
@@ -474,7 +474,7 @@ class TestPurgeApiKeysRoute:
     def test_enforces_rate_limit(self, db_session) -> None:
         actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
         redis = MagicMock()
-        redis.incr.return_value = 11
+        redis.eval.return_value = [11]
 
         with pytest.raises(HTTPException) as exc_info:
             purge_api_keys(
@@ -489,23 +489,23 @@ class TestPurgeApiKeysRoute:
 class TestEnforceApiKeyPurgeRateLimit:
     def test_allows_within_limit(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         _enforce_api_key_purge_rate_limit(redis, "user-1")
-        redis.expire.assert_called_once()
+        redis.eval.assert_called_once()
 
     def test_rejects_over_limit_with_429(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 11
+        redis.eval.return_value = [11]
         with pytest.raises(HTTPException) as exc_info:
             _enforce_api_key_purge_rate_limit(redis, "user-1")
         assert exc_info.value.status_code == 429
 
     def test_keys_by_user_id_not_shared_across_users(self) -> None:
         redis = MagicMock()
-        redis.incr.return_value = 1
+        redis.eval.return_value = [1]
         _enforce_api_key_purge_rate_limit(redis, "user-a")
         _enforce_api_key_purge_rate_limit(redis, "user-b")
-        called_keys = {call.args[0] for call in redis.incr.call_args_list}
+        called_keys = {call.args[2] for call in redis.eval.call_args_list}
         assert called_keys == {
             "security:api_key_purge:user-a",
             "security:api_key_purge:user-b",

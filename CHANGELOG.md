@@ -16,15 +16,19 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Account-security patch, part one: Google login is bound to the Google identity
+Account-security release: Google login is bound to the Google identity
 and to the account state (`S1`, findings `N1` and `N2`), the gaps found
 reviewing it are closed (`S1A`, findings `N3` re-auth part and `N16`–`N23`),
-and every password mutation revokes the account's sessions (`A4`, finding
-`ACCT-G5`). No route is added and `CONTRACT_VERSION` stays `"2.0"`.
-`PATCH /profile/update/me/` gains one optional request field,
-`current_password`. One table is added, `auth_identity_block`, by an additive
-revision in each tracked compose migration chain; nothing reads it before the
-new code runs, so it can be applied ahead of the rollout.
+every password mutation revokes the account's sessions (`A4`, finding
+`ACCT-G5`), and the follow-up fixes throttle re-authentication, make every
+rate-limit counter expire, take the client IP from trusted proxies only, and
+forbid changing the email and the password in one request (`S1B`, findings
+`N25`, `N26`, `N39`, `N47`, `N54`, `N120`). No route is added and
+`CONTRACT_VERSION` stays `"2.0"`. `PATCH /profile/update/me/` gains one
+optional request field, `current_password`. One table is added,
+`auth_identity_block`, by an additive revision in each tracked compose
+migration chain; nothing reads it before the new code runs, so it can be
+applied ahead of the rollout.
 
 ### Security
 
@@ -53,7 +57,8 @@ new code runs, so it can be applied ahead of the rollout.
   change: generation bump, session rows deleted, and the durable outbox
   effects (Redis blacklist per access JTI, user-wide v2 session-revoked event
   for consumer caches). Run it right after deploying this release; see the
-  README runbook.
+  README runbook. The default scope covers a lower bound of the affected
+  accounts; `--scope all-sessions` is the only full-fleet guarantee.
 - **Changing an email needs re-authentication** (`N3`, `N17`). On
   `PATCH /profile/update/me/`, a GOOGLE account can no longer change its email
   (`403`), and a PASSWORD account must send `current_password` (`400` when it
@@ -101,6 +106,55 @@ new code runs, so it can be applied ahead of the rollout.
   or email change: the target's sessions are revoked, the response reports
   `revocation_enqueued: true`, and the existing `edit` audit row is written,
   plus an `event=password.changed … actor=admin actor_id=<id>` log line.
+- **What "revokes every session" covers depends on `TOKEN_MODE`** (`N25`).
+  For a password change, an email change, a deletion, and the remediation, the
+  database revocation is immediate: `jti-status` denies the sessions at once.
+  The issuer itself checks an access token's revocation only in `stateful`
+  mode. In `hybrid` and `stateless`, an issued access token stays valid on the
+  issuer until it expires (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 30); in
+  `stateless` the refresh token does too, because the issuer tracks no session.
+  Even in `stateful`, the blacklist captures only the access token of the
+  account's latest login. `stateful` is required for immediate revocation.
+- **Re-authentication is throttled** (`N26`). `PATCH /profile/update/me/`
+  (email change) and `PATCH /profile/me/password/` ran the `current_password`
+  check unthrottled, so a stolen session could guess the password at hash
+  speed. Each attempt is now pre-charged, before the hash, to two windows: 5
+  per account and 20 per client IP per 15 minutes. Over either limit the
+  route answers **`429`** and computes no hash, so concurrent wrong guesses
+  cannot all reach it. A verified password resets the account window; the IP
+  window is never reset. With Redis down, the throttle follows
+  `RATE_LIMIT_FAILURE_MODE` (`503` when it fails closed).
+- **Rate-limit counters always expire** (`N47`). The login (per email and per
+  IP), refresh, Google exchange, superuser-probe, audit-log, audit-purge, and
+  API-key-purge limiters charged their counters with `INCR`, then `EXPIRE` on
+  the first hit: two round trips. A crash or a Redis error between them left a
+  counter with no TTL, a permanent lockout, in every release since `2.2.3`. One
+  Lua script, run by `EVAL` (which the compose ACLs already grant), now creates
+  each key with its TTL before incrementing it, and gives a TTL to a key the
+  old shape left without one. Thresholds and key names are unchanged.
+- **Forwarded headers are trusted from real proxies only** (`N54`, `N120`).
+  The login limiters took the client IP from `X-Forwarded-For` whatever the
+  connecting peer, and uvicorn rewrote the Google exchange limiter's address
+  with a rule of its own, which a client inside `172.16.0.0/12` could forge
+  even through Traefik. Any container on the API's network, or the image run
+  without its proxy, could rotate the header for a fresh per-IP budget. One
+  middleware now resolves the address for every limiter and log line: the
+  headers count only when the TCP peer is inside `TRUSTED_PROXY_IPS`, and the
+  client is then the `TRUSTED_PROXY_COUNT`-th entry from the right. Uvicorn
+  starts with `--no-proxy-headers`. **A deployment whose proxy is outside
+  `172.16.0.0/12` must add the proxy's address to `TRUSTED_PROXY_IPS`, or every
+  client shares the proxy's rate-limit budget.**
+- **The email and the password can no longer change in one request**
+  (contract decision 9). For any actor and any target role, superusers and
+  self-edits included, `PATCH /users/update/{user_id}/` answers
+  **`400 email_password_change_combined`** when it would change the email and
+  set a password. Nothing is applied: no write, audit row, revocation, or
+  outbox row. An echoed unchanged email with a password is still accepted.
+- **Admin credential changes are serialized** (`N39`). An admin email or
+  password update now takes the user-row lock (`SELECT … FOR UPDATE`) and
+  re-reads the row, like a role change. The combined-change refusal is decided
+  against the locked row, and two concurrent credential changes can no longer
+  lose an `auth_generation` bump.
 - **A Google account has no password to change or set.** Both routes now
   answer `403` (`Password operations are not available for this account`) for
   an account whose stored provider is not PASSWORD. The admin route used to
@@ -128,10 +182,26 @@ new code runs, so it can be applied ahead of the rollout.
   after an expiry.
 - **Behavior change: `PATCH /profile/me/password/` signs the caller out when
   it applies.** The response is still `200` with the same message. The access
-  token stops working once the revocation propagates (stateful mode) or when
-  it expires (hybrid mode), and the refresh is refused at once, so the client
-  signs in again with the new password, as after an expiry. A GOOGLE account now gets
-  `403` instead of `400 Incorrect password`.
+  token stops working once the revocation propagates (`stateful`) or when it
+  expires (`hybrid`, `stateless`). The refresh is refused at once in `stateful`
+  and `hybrid`; in `stateless` it stays valid until it expires (see the token
+  mode bullet above). The client signs in again with the new password, as
+  after an expiry. A GOOGLE account now gets `403` instead of
+  `400 Incorrect password`.
+- **Behavior change: `429` on re-authentication.** Both routes above answer
+  `429` once the account or the client IP is over its re-authentication
+  window, before any password check.
+- **Behavior change: `400 email_password_change_combined`** on
+  `PATCH /users/update/{user_id}/`, see Security. The published admin panels
+  echo the unchanged email, so editing one field still works; an
+  administrator who edits both at once gets the error.
+- **Behavior change: `TRUSTED_PROXY_IPS` is an application setting.** The
+  start script used to pass it to uvicorn's `--forwarded-allow-ips`. The app
+  now reads and validates it at startup, with the same default
+  (`172.16.0.0/12`; an empty value still means the default). `*` and anything
+  that is not an IP address or CIDR are refused, so a deployment that set
+  `TRUSTED_PROXY_IPS=*` no longer starts until it lists its proxies. An image
+  started with a custom command must pass `--no-proxy-headers` to uvicorn.
 - **Behavior change: a refused Google callback redirects** (`N21`). The
   callback is a top-level navigation from Google, so a refusal or an exchange
   failure ended on a raw JSON page on the API origin. When the OAuth session
@@ -164,6 +234,9 @@ new code runs, so it can be applied ahead of the rollout.
   conflict is a refusal.
 - `PATCH /profile/update/me/` with `"email": null` leaves the email unchanged
   instead of failing on the non-nullable column.
+- `vault_dev_m8/auth.env.example`: the commented `GOOGLE_OAUTH_REDIRECT_URI`
+  was an `http` URL, which the stack's `ENVIRONMENT=staging` refuses at
+  startup. It is now the stack's `https` callback, with the rule beside it.
 
 ### Added
 
@@ -174,10 +247,12 @@ new code runs, so it can be applied ahead of the rollout.
   password login clears the Google evidence from it.
 - `auth_user_service.scripts.google_link_remediation`: the audited eviction
   command above. `--scope reported` (default, `--confirm
-  REVOKE-GOOGLE-LINKED-SESSIONS`) revokes the report's accounts;
-  `--scope all-sessions` (`--confirm REVOKE-ALL-SESSIONS`) revokes every
-  account holding a session. Both take `--actor` and `--reason`, log ids and
-  counts only, and are idempotent.
+  REVOKE-GOOGLE-LINKED-SESSIONS`) revokes the report's accounts, which are a
+  **lower bound** (see the report below); `--scope all-sessions`
+  (`--confirm REVOKE-ALL-SESSIONS`) revokes every account holding a session
+  and is the only **full-fleet guarantee**. Both take `--actor` and
+  `--reason`, log ids and counts only, and are idempotent. What an issued
+  token still does afterwards depends on `TOKEN_MODE` (Security, above).
 - `auth_user_service.scripts.google_identity_unblock`: lifts the Google
   identity block of an admin-deleted account, by that account's id
   (`--user-id`, `--actor`, `--reason`). Idempotent.
@@ -187,6 +262,12 @@ new code runs, so it can be applied ahead of the rollout.
   that generates its own migrations needs one new revision for it.
 - `PATCH /profile/update/me/` request field `current_password` (optional,
   8–128 characters, never stored).
+- Setting `TRUSTED_PROXY_IPS` (comma-separated CIDRs or IPs, default
+  `172.16.0.0/12`), documented in every `auth.env.example`.
+- Test layer `redis_integration` (a real Redis container with the stacks' own
+  ACL; `pytest -m redis_integration tests/integration/redis`), excluded from
+  the default run like Layer B: limiter TTLs, fault injection, and concurrent
+  re-authentication.
 
 ---
 

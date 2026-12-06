@@ -1,9 +1,10 @@
 """Users routes"""
 
-from typing import Any
-from fastapi import APIRouter, HTTPException
+from typing import Any, NoReturn
+from fastapi import APIRouter, HTTPException, Request
 
-from auth_user_service.core.deps import CurrentUser, SessionDep
+from auth_user_service.core.client_ip import resolve_client_ip
+from auth_user_service.core.deps import CurrentUser, RedisDep, SessionDep
 from auth_user_service.db_models.users import (
     UpdatePassword,
     User,
@@ -25,6 +26,13 @@ from auth_user_service.services.profile import (
     EmailChangeNotAllowed,
     ProfileController,
 )
+from auth_user_service.services.reauth import (
+    REAUTH_RATE_LIMITED_DETAIL,
+    REAUTH_UNAVAILABLE_DETAIL,
+    RedisReauthGate,
+    ReauthRateLimited,
+    ReauthUnavailable,
+)
 from auth_user_service.services.role_admin import delete_user_account
 from auth_sdk_m8.authorization import has_superuser_privileges
 from auth_sdk_m8.controllers.base import BaseController
@@ -37,13 +45,30 @@ from auth_user_service.core.exceptions import handle_route_exception
 router = APIRouter(prefix="/profile", tags=["profile"])
 
 
+def _reauth_gate(request: Request, redis: RedisDep, user_id: object) -> RedisReauthGate:
+    """The re-authentication throttle for this caller and client IP (S1B)."""
+    return RedisReauthGate(redis, user_id=user_id, ip=resolve_client_ip(request))
+
+
+def _raise_for_throttle(ex: Exception) -> NoReturn:
+    """Map a refused re-authentication attempt to its HTTP status."""
+    if isinstance(ex, ReauthRateLimited):
+        raise HTTPException(status_code=429, detail=REAUTH_RATE_LIMITED_DETAIL) from ex
+    raise HTTPException(status_code=503, detail=REAUTH_UNAVAILABLE_DETAIL) from ex
+
+
 @router.patch(
     "/update/me/",
     response_model=ResponseUser,
     responses=BaseController.get_error_responses(),
 )
 def update_user_me(
-    *, session: SessionDep, current_user: CurrentUser, user_in: UserUpdateMe
+    *,
+    request: Request,
+    session: SessionDep,
+    redis: RedisDep,
+    current_user: CurrentUser,
+    user_in: UserUpdateMe,
 ) -> Any:
     """
     Update own user.
@@ -51,14 +76,23 @@ def update_user_me(
     An email change needs ``current_password`` (PASSWORD accounts) and is
     refused for GOOGLE accounts. An applied change clears ``email_verified`` and
     revokes every session, this one included, so the client signs in again.
+    Each ``current_password`` attempt is throttled per account and per client
+    IP before the password is checked (``429``).
     """
 
     try:
         db_user = session.get(User, current_user.id)
         if db_user is None:
             raise HTTPException(status_code=404, detail="User not found")
-        result = ProfileController.update_me(session, db_user, user_in)
+        result = ProfileController.update_me(
+            session,
+            db_user,
+            user_in,
+            reauth=_reauth_gate(request, redis, current_user.id),
+        )
         return ResponseUser(success=True, user=result.user)
+    except (ReauthRateLimited, ReauthUnavailable) as ex:
+        _raise_for_throttle(ex)
     except EmailChangeNotAllowed as ex:
         raise HTTPException(
             status_code=403,
@@ -87,7 +121,12 @@ def update_user_me(
     responses=BaseController.get_error_responses(),
 )
 def update_password_me(
-    *, session: SessionDep, body: UpdatePassword, current_user: CurrentUser
+    *,
+    request: Request,
+    session: SessionDep,
+    redis: RedisDep,
+    body: UpdatePassword,
+    current_user: CurrentUser,
 ) -> Any:
     """
     Update own password.
@@ -95,6 +134,8 @@ def update_password_me(
     Refused for an account that does not sign in with a password (GOOGLE). An
     applied change bumps ``auth_generation`` and revokes every session, this
     one included, so the client signs in again with the new password (``D-c``).
+    Each attempt is throttled per account and per client IP before the current
+    password is checked (``429``).
     """
     try:
         db_user = session.get(User, current_user.id)
@@ -105,8 +146,11 @@ def update_password_me(
             db_user,
             current_password=body.current_password,
             new_password=body.new_password,
+            reauth=_reauth_gate(request, redis, current_user.id),
         )
         return Message(message="Password updated successfully")
+    except (ReauthRateLimited, ReauthUnavailable) as ex:
+        _raise_for_throttle(ex)
     except PasswordNotAllowed as ex:
         raise HTTPException(status_code=403, detail=PASSWORD_NOT_ALLOWED_DETAIL) from ex
     except IncorrectCurrentPassword as ex:
