@@ -18,6 +18,7 @@ rejected; scope violation denied.
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -116,6 +117,131 @@ def test_registry_cached_per_snapshot(monkeypatch) -> None:
         settings, "PRIVATE_API_CONSUMERS", _consumers(a=("s", ["introspection"]))
     )
     assert get_consumer_registry() is get_consumer_registry()
+
+
+# ── rotation overlap: two secrets per consumer (auth-sdk-m8 3.3.0) ──────────────
+
+
+def _overlap(secrets: list[str], scopes: list[str]) -> ConsumerCredentialConfig:
+    return ConsumerCredentialConfig(
+        secret=[SecretStr(value) for value in secrets], scopes=scopes
+    )
+
+
+def test_registry_overlap_accepts_both_secrets_and_no_other(monkeypatch) -> None:
+    """Plaintext + hashed pair: either secret authenticates the same id."""
+    encoded_next = ConsumerCredential.create("media", "next-secret").encoded_secret
+    monkeypatch.setattr(
+        settings,
+        "PRIVATE_API_CONSUMERS",
+        {"media": _overlap(["old-secret", encoded_next], ["api-key-introspection"])},
+    )
+    registry = get_consumer_registry()
+    assert registry is not None
+    for secret in ("old-secret", "next-secret"):
+        cred = registry.verify("media", secret)
+        assert cred is not None and cred.client_id == "media"
+        assert cred.has_scope(ConsumerScope.API_KEY_INTROSPECTION)
+    assert registry.verify("media", "other-secret") is None
+    assert registry.overlapping_client_ids == frozenset({"media"})
+
+
+def test_registry_overlap_with_two_hashed_secrets(monkeypatch) -> None:
+    encoded = [
+        ConsumerCredential.create("svc", value).encoded_secret
+        for value in ("hashed-old", "hashed-new")
+    ]
+    monkeypatch.setattr(
+        settings, "PRIVATE_API_CONSUMERS", {"svc": _overlap(encoded, ["event-stream"])}
+    )
+    registry = get_consumer_registry()
+    assert registry is not None
+    assert registry.verify("svc", "hashed-old") is not None
+    assert registry.verify("svc", "hashed-new") is not None
+
+
+def test_single_item_list_is_one_secret(monkeypatch) -> None:
+    monkeypatch.setattr(
+        settings, "PRIVATE_API_CONSUMERS", {"a": _overlap(["only"], ["introspection"])}
+    )
+    registry = get_consumer_registry()
+    assert registry is not None
+    assert registry.verify("a", "only") is not None
+    assert registry.overlapping_client_ids == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("secrets", "match"),
+    [
+        ([], "between 1 and 2"),
+        (["one", "two", "three"], "between 1 and 2"),
+        (["same", "same"], "repeats a value"),
+    ],
+)
+def test_overlap_bounds_refused_at_config(secrets: list[str], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        _overlap(secrets, ["introspection"])
+
+
+def test_overlap_from_json_settings_shape() -> None:
+    """The env JSON form: ``"secret": [..]`` parses into the overlap."""
+    cfg = ConsumerCredentialConfig.model_validate(
+        {"secret": ["old-value", "new-value"], "scopes": ["introspection"]}
+    )
+    assert cfg.secret_values() == ("old-value", "new-value")
+    single = ConsumerCredentialConfig.model_validate({"secret": "only-value"})
+    assert single.secret_values() == ("only-value",)
+
+
+def test_overlap_route_paths(monkeypatch) -> None:
+    """End to end through the private-route guard: both secrets 200, other 401."""
+    monkeypatch.setattr(
+        settings,
+        "PRIVATE_API_CONSUMERS",
+        {"a": _overlap(["secret-old", "secret-new"], ["introspection"])},
+    )
+    client = _guarded_client(ConsumerScope.INTROSPECTION)
+    for token in ("secret-old", "secret-new"):
+        response = client.get(
+            "/p", headers={"X-Internal-Client": "a", "X-Internal-Token": token}
+        )
+        assert response.status_code == 200
+    assert (
+        client.get(
+            "/p", headers={"X-Internal-Client": "a", "X-Internal-Token": "secret-x"}
+        ).status_code
+        == 401
+    )
+
+
+def test_startup_names_overlaps_left_in_place(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(
+        settings,
+        "PRIVATE_API_CONSUMERS",
+        {
+            "a": _overlap(["s-old", "s-new"], ["introspection"]),
+            "b": _overlap(["only"], ["event-stream"]),
+        },
+    )
+    logger = logging.getLogger("test.overlap")
+    with caplog.at_level(logging.WARNING, logger="test.overlap"):
+        assert cr.warn_rotation_overlaps(logger) == frozenset({"a"})
+    assert "1 consumer(s): a" in caplog.text
+    assert "s-old" not in caplog.text and "s-new" not in caplog.text
+
+
+def test_startup_overlap_warning_silent_without_overlap(monkeypatch, caplog) -> None:
+    logger = logging.getLogger("test.overlap")
+    monkeypatch.setattr(settings, "PRIVATE_API_CONSUMERS", {})
+    with caplog.at_level(logging.WARNING, logger="test.overlap"):
+        assert cr.warn_rotation_overlaps(logger) == frozenset()
+    monkeypatch.setattr(
+        settings, "PRIVATE_API_CONSUMERS", _consumers(a=("s", ["introspection"]))
+    )
+    cr._build_registry.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="test.overlap"):
+        assert cr.warn_rotation_overlaps(logger) == frozenset()
+    assert "rotation overlap" not in caplog.text
 
 
 # ── service_token ─────────────────────────────────────────────────────────────

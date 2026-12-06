@@ -323,7 +323,7 @@ steps are the same minus the wipe/audit — that playbook is cross-referenced ra
 | Fernet payload key | `TOKENS_ENCRYPTION_KEY` (+ `_OLD`) | **Yes** (dual-key) | `MultiFernet([new, old])` | None during window |
 | Event signing key | `EVENT_SIGNING_KEY` | Soft (best-effort stream) | Fleet-coordinated; JTI blacklist stays authoritative | None |
 | Shared private-API secret | `PRIVATE_API_SECRET` | No (fleet cutover) | Shared secret + service-token signer | None (service only) |
-| Per-consumer credential | `PRIVATE_API_CONSUMERS` entry | **Yes** (per-entry) | Independent hashed entry per consumer | None (one consumer) |
+| Per-consumer credential | `PRIVATE_API_CONSUMERS` entry | **Yes** (two-secret overlap, 2.3.0) | Independent hashed entry per consumer; `secret` holds the current and next value during a rotation | None during window (one consumer) |
 | Scrape credential | `METRICS_SCRAPE_CREDENTIAL` | Coordinated (auth + Prometheus) | Static bearer credential | None (metrics only) |
 | Health-detail credential | `HEALTH_DETAIL_CREDENTIAL` | Coordinated (auth + monitoring tooling) | Static bearer credential | None (health reads only) |
 | Google OAuth2 client secret | `GOOGLE_CLIENT_SECRET` | **Yes** (two-secret overlap at Google) | Google Console dual-secret | None (login flow only) |
@@ -440,10 +440,15 @@ key, then flip it back. **Blast radius:** event stream only; no user impact. **V
 ### Private-API secret & per-consumer credentials
 
 **Per-consumer (`PRIVATE_API_CONSUMERS`, the only private-API auth model — Phase 9.1).** Each consumer
-holds its own hashed entry, so rotation is independent: generate a new secret, update that consumer's
-entry (`sha256$<salt>$<digest>` or plaintext) in `auth.env` and the matching secret in that consumer's
-env, then redeploy the auth service and that one consumer. **Blast radius:** one consumer; no other
-holder is touched. Scopes (deny-by-default) are unchanged by a secret rotation.
+holds its own hashed entry, so rotation is independent. Since 2.3.0 (auth-sdk-m8 3.3.0) it has no
+refusal window: set that consumer's `secret` to a list of the current and the new value
+(`sha256$<salt>$<digest>` or plaintext) in `auth.env` and redeploy the auth service; both now
+authenticate the same consumer id. Switch the consumer's env to the new secret and redeploy it, then
+set `secret` back to the new value alone and redeploy the auth service. Keeping the id keeps an
+API-key introspection consumer's audience bindings intact. At most two values are accepted, and startup
+warns while an overlap is held. After a **leak**, replace the value outright instead. **Blast
+radius:** one consumer; no other holder is touched. Scopes (deny-by-default) are unchanged by a secret
+rotation.
 
 **Legacy single-secret mode — retired (v1.0.0).** The shared `X-Internal-Token` == `PRIVATE_API_SECRET`
 gate no longer authorizes the private API. `PRIVATE_API_CONSUMERS` is now required: with it empty every

@@ -511,7 +511,7 @@ Or use `bash init.sh` in any asymmetric stack — it generates the correct key t
 | `OAUTH_ALLOWED_REDIRECT_PREFIXES` | no | Optional full-URI prefix allowlist. Required for `http://` and `https://` redirects to pin trusted callback origins; optional for native public-client schemes. Plain HTTP is limited to localhost and rejected in production/staging. |
 | `CORS_ALLOWED_ORIGIN_SCHEMES` | no | Scheme-level CORS origins for native-app `fetch()` calls (e.g. `chrome-extension://`). |
 | `PRIVATE_API_SECRET` | yes | Signs the short-TTL service tokens and gates the `/health` detail body + `/metrics`. **No longer a private-route gate** (the legacy shared `X-Internal-Token` path was retired in v1.0.0 — `PRIVATE_API_CONSUMERS` replaces it). |
-| `PRIVATE_API_CONSUMERS` | yes¹ | Per-consumer private-API credentials: JSON map of consumer id → `{secret, scopes}` (scopes: `introspection` / `api-key-introspection` / `event-stream` / `user-create`, deny-by-default; `secret` plaintext or hashed `sha256$<salt>$<digest>`). The **only** private-API auth model — each consumer presents `X-Internal-Client` + `X-Internal-Token` (or exchanges it for a service token). `api-key-introspection` is the dedicated §3.12 grant — it is never implied by `introspection`, and the consumer id it is granted to **is** the API-key audience, so see [Provisioning the `API_KEY_INTROSPECTION` scope](#provisioning-the-api_key_introspection-scope) before granting it. ¹Empty is allowed but then every `/private/*` call fails closed (`401`) and the service-token exchange is disabled (`404`). |
+| `PRIVATE_API_CONSUMERS` | yes¹ | Per-consumer private-API credentials: JSON map of consumer id → `{secret, scopes}` (scopes: `introspection` / `api-key-introspection` / `event-stream` / `user-create`, deny-by-default; `secret` plaintext or hashed `sha256$<salt>$<digest>`, or a list of two such values during a rotation overlap, since 2.3.0). The **only** private-API auth model — each consumer presents `X-Internal-Client` + `X-Internal-Token` (or exchanges it for a service token). `api-key-introspection` is the dedicated §3.12 grant — it is never implied by `introspection`, and the consumer id it is granted to **is** the API-key audience, so see [Provisioning the `API_KEY_INTROSPECTION` scope](#provisioning-the-api_key_introspection-scope) before granting it. ¹Empty is allowed but then every `/private/*` call fails closed (`401`) and the service-token exchange is disabled (`404`). |
 
 ### Event Signing
 
@@ -990,38 +990,40 @@ PRIVATE_API_SECRET=<the secret for media-service in PRIVATE_API_CONSUMERS>
 
 #### Rotating a consumer secret
 
-Rolling rotation (no downtime) — **only for a consumer that does *not* hold
-`api-key-introspection`**; see the warning below:
+Since 2.3.0 (auth-sdk-m8 3.3.0) a consumer's secret is rotated **in place**,
+with no downtime, through a two-secret overlap. It keeps the same consumer id,
+so it is safe for every consumer, including one that holds
+`api-key-introspection`, whose id is its API-key audience:
 
-1. Add a `<consumer-id>-new` entry to the issuer's `PRIVATE_API_CONSUMERS`
-   with the new secret and the same scopes.
-2. Reload the issuer (signal `SIGHUP` or restart). Both entries are now
-   valid.
+1. Generate the new secret. In the consumer's existing entry, turn `secret`
+   into a list holding the current value and the new one (each plaintext or
+   hashed `sha256$<salt>$<digest>`):
+
+   ```json
+   {"media-service": {"secret": ["<current>", "<new>"],
+                      "scopes": ["introspection", "event-stream"]}}
+   ```
+
+2. Reload the issuer (signal `SIGHUP` or restart). Both secrets now
+   authenticate the same id.
 3. Update the consumer's `PRIVATE_API_SECRET` to the new secret and restart
    the consumer.
-4. Remove the old `<consumer-id>` entry from `PRIVATE_API_CONSUMERS` and
-   reload the issuer again.
+4. Put `secret` back to the new value alone, and reload the issuer again.
 
-> **Never use the parallel-id recipe for an API-key introspection consumer.**
-> The consumer id **is** the evaluated audience (§3.12 step 8) and a key's
-> audience set is immutable after issuance, so a consumer that starts
-> presenting `<consumer-id>-new` is a *different* audience: every key bound to
-> `<consumer-id>` is answered `active: false`, which the consumer maps to a
-> generic `401 Invalid or expired API key`. Nothing fails loudly — the
-> credential is valid, the service is healthy, its JTI-status path keeps
-> working, and only API-key-authenticated callers are locked out, looking
-> exactly like a revoked key. Rotate such a consumer **in place** instead
-> (same client id, new secret), accepting a short window:
->
-> 1. Write the new hashed secret onto the **existing** `<consumer-id>` entry
->    and reload the issuer.
-> 2. Update the consumer's `PRIVATE_API_SECRET` and restart it.
->
-> Between the two steps the consumer's API-key routes fail closed with `503`
-> (never bare-key acceptance), and its audience bindings are untouched.
-> If a genuinely zero-downtime rotation is required, it is a **key** rotation,
-> not a credential rotation: issue replacement keys bound to the new audience
-> id first, then migrate integrations, then retire the old id.
+An entry holds at most two secrets: an empty list, a third value or a repeated
+value is refused at startup. While any entry still holds two, startup logs a
+warning that names the consumer id (never the secret), so an overlap left in
+place does not keep the previous secret valid unseen.
+
+> **Do not rotate by adding a parallel `<consumer-id>-new` entry.** That
+> recipe was the only zero-downtime option before 2.3.0, and it is still wrong
+> for an API-key introspection consumer: the consumer id **is** the evaluated
+> audience (§3.12 step 8) and a key's audience set is immutable after
+> issuance, so a consumer that starts presenting `<consumer-id>-new` is a
+> *different* audience. Every key bound to `<consumer-id>` is then answered
+> `active: false`, which the consumer maps to a generic
+> `401 Invalid or expired API key`, and nothing fails loudly. Use the overlap
+> above instead.
 
 If the consumer uses the service-token exchange (`/private/v1/service-token`),
 its short-TTL tokens expire within `SERVICE_TOKEN_TTL_SECONDS` (default 300 s)
@@ -1043,7 +1045,8 @@ A stolen short-TTL service token expires naturally within
 For a stolen bootstrap credential (`X-Internal-Token`), rotate immediately:
 remove the old entry from `PRIVATE_API_CONSUMERS`, reload the issuer, then
 add the new entry. The issuer rejects the old credential the moment the
-registry is updated.
+registry is updated. Do **not** use the two-secret overlap after a leak: it
+would keep the stolen secret valid for the whole overlap.
 
 #### Verification with `security-tests-m8`
 
@@ -1211,9 +1214,10 @@ planned (Phase 9, P9-9).
 
 #### 7 — Rotation and revocation
 
-- **Rotation:** rotate an introspection consumer **in place** (same client id,
-  new secret). The parallel `<consumer-id>-new` recipe silently breaks every
-  audience binding — see the warning under
+- **Rotation:** rotate an introspection consumer **in place** (same client id)
+  through the two-secret overlap (2.3.0), so there is no `503` window and
+  every audience binding is untouched. The parallel `<consumer-id>-new` recipe
+  silently breaks every audience binding — see
   [Rotating a consumer secret](#rotating-a-consumer-secret).
 - **Revocation:** remove the consumer's entry and reload. Its bootstrap
   credential is refused (`401`) immediately, and its id stops being an eligible

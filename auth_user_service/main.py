@@ -195,6 +195,11 @@ def _startup_checks() -> None:
             "rejected (401). Configure per-consumer credentials to enable "
             "inter-service calls."
         )
+    # A two-secret rotation overlap (auth-sdk-m8 3.3.0) is meant to be brief;
+    # name any left in place so the previous secret does not stay valid unseen.
+    from auth_user_service.core.consumer_registry import warn_rotation_overlaps
+
+    warn_rotation_overlaps(_logger)
 
     # Re-log the break-glass kid binding warning here: Settings emits it while
     # the module is imported, before application logging is configured, so it is

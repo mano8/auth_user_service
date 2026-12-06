@@ -14,6 +14,56 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [2.3.0] - 2026-12-06
+
+Minor release: cascades `auth-sdk-m8` 3.3.0 and `fastapi-m8` 4.7.0, and lets a
+`PRIVATE_API_CONSUMERS` entry hold two secrets so a consumer's secret is
+rotated in place with no `401`/`503` window.
+
+### Added
+
+- **Two-secret rotation overlap per consumer.** A `PRIVATE_API_CONSUMERS`
+  entry's `secret` may be one value or a list of two (the current secret and
+  the next one), each plaintext or hashed `sha256$<salt>$<digest>` and
+  detected independently. Either secret authenticates the same consumer id,
+  so an API-key introspection consumer keeps its audience bindings and no
+  longer has a `503` window during a rotation. An empty list, a third value or
+  a repeated value is refused at startup (`ConsumerCredentialConfig`). The
+  pair is loaded as one auth-sdk-m8 3.3.0 credential holding two digests,
+  whose every check runs the same constant-time comparisons for a known,
+  overlapping or unknown id.
+- Startup warns while any entry still holds two secrets, naming the consumer
+  ids and never a secret (`warn_rotation_overlaps`).
+
+### Changed
+
+- **`auth-sdk-m8` floor `>=3.2.3` → `>=3.3.0`** in
+  `auth_user_service/requirements_base.txt`; the lock moves narrowly to
+  `3.3.0`.
+- **Examples on `fastapi-m8` `4.7.0`**: the floor `>=4.6.2` → `>=4.7.0` in
+  `examples/fastapi_full/requirements_base.txt`,
+  `examples/fastapi_minimal/requirements.txt` and the inline install in
+  `.github/workflows/database-integration.yaml`;
+  `examples/fastapi_full/requirements_prod.lock` moves narrowly to
+  `fastapi-m8` 4.7.0 and `auth-sdk-m8` 3.3.0.
+- **Compose stacks pinned to `tepochtli/fa-auth-m8:2.3.0`**: `hardened_m8`
+  (base + `production`) and `vault_dev_m8`, with `README.md`, `DOCKERHUB.md`
+  and the stack READMEs.
+
+### Documentation
+
+- README *Rotating a consumer secret* is now the in-place overlap procedure;
+  the parallel `<consumer-id>-new` recipe and the introspection consumer's
+  `503` window are retired. A leaked secret is still replaced outright.
+- Every stack's `auth.env*` template documents the two-secret form beside
+  `PRIVATE_API_CONSUMERS`; `examples/docker_compose/SECURITY.md` updates the
+  rotation table and playbook.
+- Env templates checked against the settings classes of `auth-sdk-m8` 3.3.0
+  and `fastapi-m8` 4.7.0: no stale key and no missing required key in any
+  stack (`vault_dev_m8` takes `DB_PASSWORD` from Vault by design).
+
+---
+
 ## [2.2.5] - 2026-12-06
 
 Dependency release: cascades `auth-sdk-m8` 3.2.3 and `fastapi-m8` 4.6.2 and
