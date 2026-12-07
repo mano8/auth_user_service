@@ -14,7 +14,7 @@ import re
 import uuid as _uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from urllib.parse import urlparse
 
@@ -23,6 +23,7 @@ from auth_user_service.core.client import (
     ExchangeRateLimiter,
     OAuthSessionStore,
 )
+from auth_user_service.core.client_ip import resolve_client_ip
 from auth_user_service.core.config import settings
 from auth_user_service.core.deps import get_redis_client
 from auth_user_service.services.auth import AuthController
@@ -38,9 +39,16 @@ _CHALLENGE_RE = re.compile(r"[A-Za-z0-9\-_]{43,128}")
 _VERIFIER_RE = re.compile(r"[A-Za-z0-9\-._~]{43,128}")
 # Web origin schemes require explicit scheme and prefix allowlisting.
 _WEB_SCHEMES = {"http://", "https://"}
-# Maximum sizes for defensive payload caps.
+# Maximum sizes for defensive payload caps. The auth-code payload carries the
+# access and the refresh token (S1F), plus bounded user fields.
 _SESSION_PAYLOAD_MAX = 4096
-_AUTH_CODE_PAYLOAD_MAX = 8192
+_AUTH_CODE_PAYLOAD_MAX = 16384
+# The payload fields the response body never carries: the PKCE challenge, and
+# the refresh token, which only reaches the browser as its HttpOnly cookie.
+_PAYLOAD_PRIVATE_FIELDS = frozenset({"code_challenge", "refresh_token"})
+# The Google sign-in cookies, with the attributes the callback used to set.
+_SECURE_COOKIE = settings.ENVIRONMENT != "local"
+_REFRESH_COOKIE_MAX_AGE = settings.REFRESH_TOKEN_COOKIE_EXPIRE_SECONDS
 
 
 def _build_cors_origin_regex(schemes: list[str]) -> str | None:
@@ -181,11 +189,16 @@ async def get_google_login_url(
     if not _CHALLENGE_RE.fullmatch(code_challenge):
         raise HTTPException(status_code=400, detail="code_challenge format invalid.")
 
+    # Fixed config URI only (S1): an empty value used to be sent as no
+    # redirect_uri at all. Startup refuses Google credentials without it.
+    callback_uri = settings.GOOGLE_OAUTH_REDIRECT_URI
+    if not callback_uri:
+        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
+
     redis = get_redis_client()
     if redis is None:
         raise HTTPException(status_code=503, detail="Cache service unavailable.")
 
-    callback_uri = settings.GOOGLE_OAUTH_REDIRECT_URI or None
     url, state, pkce_verifier = AuthController.get_google_login_url(
         redirect_uri=callback_uri
     )
@@ -247,23 +260,52 @@ def _pop_auth_code_payload(redis: object, code: str) -> dict:
     return json.loads(raw)
 
 
+def _set_google_cookies(response: Response, payload: dict) -> None:
+    """Set the ``refresh_token`` cookie of a Google login.
+
+    Google sign-in sets its cookie here, on the exchange's response, and not
+    on the callback's top-level redirect (S1F, ``N97``): the exchange is a
+    request the client orders with its other cookie-changing requests. The
+    cookie carries the password login's attributes (``HttpOnly``,
+    ``SameSite=Strict``, ``Secure`` outside ``local``): the exchange is a
+    request of the client, not a cross-site navigation, so nothing needs
+    ``Lax`` (S1G, ``N128``). The access token travels in the body only, as
+    for a password login; no route reads an access-token cookie. A payload
+    stored by an earlier version carries no refresh token (its callback
+    already set the cookie), so it sets nothing.
+    """
+    refresh_token = payload.get("refresh_token")
+    if isinstance(refresh_token, str) and refresh_token:
+        response.set_cookie(
+            key="refresh_token",
+            value=refresh_token,
+            httponly=True,
+            secure=_SECURE_COOKIE,
+            samesite="strict",
+            max_age=_REFRESH_COOKIE_MAX_AGE,
+        )
+
+
 @router.post("/exchange/")
 async def exchange_auth_code(
     request: Request,
     body: ExchangeRequest,
+    response: Response,
 ) -> dict:
-    """Exchange a one-time auth code for tokens.
+    """Exchange a one-time auth code for tokens, and set the session cookies.
 
     The ``code`` was delivered via URL fragment to the extension's
     ``redirect_target`` after a successful Google OAuth callback.  This
     endpoint atomically pops the code from Redis (GETDEL) and verifies the
     extension-supplied PKCE ``code_verifier`` against the challenge that was
-    bound to the code at login-initiation time.
+    bound to the code at login-initiation time. Only then does it set the
+    ``refresh_token`` cookie (S1F, S1G); the body is the payload without its
+    challenge and refresh token. It touches no database.
 
     Rate-limited to 10 requests/minute per client IP to prevent Redis
     amplification from probe traffic.
     """
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = resolve_client_ip(request)
 
     redis = get_redis_client()
     if redis is None:
@@ -293,8 +335,9 @@ async def exchange_auth_code(
     if body.client_hint:
         logger.debug("exchange: client_hint=%s", body.client_hint)
 
+    _set_google_cookies(response, payload)
     _inc_exchange_metric("success")
-    return {k: v for k, v in payload.items() if k != "code_challenge"}
+    return {k: v for k, v in payload.items() if k not in _PAYLOAD_PRIVATE_FIELDS}
 
 
 def _inc_exchange_metric(result: str) -> None:

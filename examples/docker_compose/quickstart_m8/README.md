@@ -187,10 +187,12 @@ All requests go through Traefik. Use port `9000` (HTTP) during development:
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `60` | Access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_MINUTES` | `3600` | Refresh token lifetime (60 h) |
 | `LOGIN_RATE_LIMIT_REQUESTS` | `5` | Max login attempts per window per email |
+| `LOGIN_IP_RATE_LIMIT_REQUESTS` | `50` | Max login attempts per window per client IP, across every email |
 | `LOGIN_RATE_LIMIT_WINDOW_MINUTES` | `15` | Login rate-limit window in minutes |
 | `REFRESH_RATE_LIMIT_REQUESTS` | `10` | Max refresh rotations per window per user |
 | `REFRESH_RATE_LIMIT_WINDOW_MINUTES` | `5` | Refresh rate-limit window in minutes |
 | `TRUSTED_PROXY_COUNT` | `1` | Trusted reverse-proxy hops in front. Used to extract real client IP from `X-Forwarded-For`. Set to `0` if no proxy. |
+| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | Peers whose `X-Forwarded-For`/`-Proto` are trusted; any other peer is the client. Same chain as `TRUSTED_PROXY_COUNT`; `*` is refused. This stack sets `172.16.0.2/32`: Traefik's pinned address (`ipv4_address` in `docker-compose.yml`), so a sibling container cannot forge its client IP. The default trusts every Docker bridge. |
 | `METRICS_ENABLED` | `false` | Set to `true` to expose `/user/metrics` |
 | `AUTH_SERVICE_ROLE` | `issuer` | This service signs tokens |
 | `TOKEN_ISSUER` | `https://auth.example.com` | `iss` claim; must be identical in every consumer. Required when `TOKEN_STRICT_VALIDATION=true` |

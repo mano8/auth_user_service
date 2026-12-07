@@ -115,7 +115,7 @@ http:
       IPAllowList:
         # Dashboard: localhost only. The host reaches the loopback-published :8080 via
         # the bridge gateway (SNAT), so only the gateway + loopback are trusted. Sibling
-        # containers (172.16.0.x, x>1) and anything on the host's LAN are NOT allowed.
+        # containers (172.16.1.x) and anything on the host's LAN are NOT allowed.
         sourceRange:
           - "127.0.0.1/32"
           - "172.16.0.1/32"   # this stack's pinned bridge gateway == the Docker host

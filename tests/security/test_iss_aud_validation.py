@@ -12,7 +12,7 @@ Verifies that:
 
 import uuid
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import jwt
 import pytest
@@ -22,6 +22,17 @@ from pydantic import SecretStr
 from auth_sdk_m8.schemas.auth import TokenAccessData, TokenSecret
 from auth_sdk_m8.security import TokenValidationConfig, TokenValidator
 from auth_user_service.core.security import SecurityHelper
+
+
+@pytest.fixture(autouse=True)
+def _session_is_current():
+    """These tests cover the JWT and Redis checks; the DB decision is current.
+
+    The stateful DB-authoritative decision (S1D) has its own suite
+    (``tests/security/test_issuer_freshness.py``).
+    """
+    with patch("auth_user_service.core.deps.principal_is_fresh", return_value=True):
+        yield
 
 
 _SECRET = TokenSecret(
@@ -196,7 +207,7 @@ class TestGetCurrentUserIssAud:
         )
         with patch("auth_user_service.core.deps._access_validator", strict_validator):
             with pytest.raises(HTTPException) as exc_info:
-                get_current_user(token=wrong_token)
+                get_current_user(session=MagicMock(), token=wrong_token)
         assert exc_info.value.status_code == 403
 
     def test_wrong_audience_raises_403(self):
@@ -214,7 +225,7 @@ class TestGetCurrentUserIssAud:
         )
         with patch("auth_user_service.core.deps._access_validator", strict_validator):
             with pytest.raises(HTTPException) as exc_info:
-                get_current_user(token=wrong_token)
+                get_current_user(session=MagicMock(), token=wrong_token)
         assert exc_info.value.status_code == 403
 
 

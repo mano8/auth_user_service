@@ -318,10 +318,13 @@ def test_example_smoke_runs_on_main_nightly_and_release() -> None:
 def test_layer_b_is_excluded_from_the_default_pytest_run() -> None:
     """The default suite stays Docker-free by configuration, not by convention."""
     pytest_ini = (REPO_ROOT / "pytest.ini").read_text()
-    assert '-m "not database_integration"' in pytest_ini, (
-        "pytest.ini must deselect the database_integration marker by default so "
-        "the unit gate never requires Docker."
+    assert '-m "not database_integration and not redis_integration"' in pytest_ini, (
+        "pytest.ini must deselect the database_integration and redis_integration "
+        "markers by default so the unit gate never requires Docker."
     )
     assert "database_integration:" in pytest_ini, (
         "The database_integration marker must be registered (--strict-markers)."
+    )
+    assert "redis_integration:" in pytest_ini, (
+        "The redis_integration marker must be registered (--strict-markers)."
     )

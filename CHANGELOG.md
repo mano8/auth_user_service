@@ -14,6 +14,464 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [2.4.0] - 2026-12-07
+
+Account-security release: Google login is bound to the Google identity
+and to the account state (`S1`, findings `N1` and `N2`), the gaps found
+reviewing it are closed (`S1A`, findings `N3` re-auth part and `N16`–`N23`),
+every password mutation revokes the account's sessions (`A4`, finding
+`ACCT-G5`), and the follow-up fixes throttle re-authentication, make every
+rate-limit counter expire, take the client IP from trusted proxies only, and
+forbid changing the email and the password in one request (`S1B`, findings
+`N25`, `N26`, `N39`, `N47`, `N54`, `N120`). Revocation then holds at the
+issuer in every token mode, privileged changes are authorized from the stored
+account, and logout ends its own session family (`S1D`, findings `N69`,
+`N70`, `N89`, `N91`, `N100`). Credential changes and the remediation now
+revoke API keys, key creation is serialized with them, and the fleet-wide
+remediation reaches every account (`S1E`, findings `N71`, `N78`, `N79`).
+Every session writer is serialized on the account's row lock, and Google
+sign-in sets its cookies when the code is exchanged rather than on the callback
+redirect (`S1F`, findings `N97`, `N98`). The API-key purge joins the sensitive
+routes, every maintained stack trusts only its own proxy, the env templates
+document every setting, and Google's refresh cookie matches the password
+login's (`S1G`, findings `N125`–`N128`). No
+route is added and `CONTRACT_VERSION` stays
+`"2.0"`. `PATCH /profile/update/me/` gains one optional request field,
+`current_password`. One table, `auth_identity_block`, and one nullable column,
+`auth_client_session.session_family`, are added by additive revisions in each
+tracked compose migration chain; nothing reads them before the new code runs,
+so they can be applied ahead of the rollout.
+
+### Security
+
+- **A Google login can no longer enter an account just because the email
+  matches** (`N1`). Up to `2.2.3` the callback looked up the account by the
+  email Google asserted and ignored its `provider`, `oauth_user_id`, and
+  Google's `email_verified` claim. Any Google identity asserting a PASSWORD
+  account's email, the first superuser's included, got tokens and a session
+  for that account. The account is now found only by
+  `(provider=GOOGLE, oauth_user_id=<Google sub>)`. A new identity whose email
+  another account already holds is refused. That covers a PASSWORD account
+  and a Google account bound to a different `sub`. There is no implicit
+  linking.
+- **Google must assert `email_verified: true`** to create or enter an
+  account. A missing claim is refused as well, instead of failing schema
+  validation with a `500`.
+- **Disabled accounts get no token or session from Google login** (`N2`).
+  `is_active` was checked for password login only. The check now runs before
+  anything is minted.
+- **The Google callback URI comes from configuration only.** When
+  `GOOGLE_OAUTH_REDIRECT_URI` was empty, the callback rebuilt it from the
+  request's `Host` header through `request.url_for`, and `/google-api/login-url/`
+  sent no `redirect_uri` at all. Both routes now answer `503` without it.
+- **Sessions obtained through the old implicit link can be evicted** (`N16`).
+  The new audited command `google_link_remediation` revokes them like a role
+  change: generation bump, session rows deleted, and the durable outbox
+  effects (Redis blacklist per access JTI, user-wide v2 session-revoked event
+  for consumer caches). Run it right after deploying this release; see the
+  README runbook. The default scope covers a lower bound of the affected
+  accounts; `--scope all-sessions` is the only full-fleet guarantee.
+- **Changing an email needs re-authentication** (`N3`, `N17`). On
+  `PATCH /profile/update/me/`, a GOOGLE account can no longer change its email
+  (`403`), and a PASSWORD account must send `current_password` (`400` when it
+  is missing or wrong). The password is checked with constant work **before**
+  the new address is looked up, so the `409` for an address in use no longer
+  answers a caller without the password. Before, a stolen access token was
+  enough to move the account to another address, and a Google account could
+  squat an unused address whose real owner's Google sign-in was then refused.
+- **An applied email change revokes** — self-service and admin
+  (`PATCH /users/update/{user_id}/`) alike: `email_verified` becomes `false`,
+  `auth_generation` is bumped, and every session is revoked with the durable
+  outbox effects. The admin response reports `revocation_enqueued: true`.
+- **Self-service deletion revokes like admin deletion** (`N19`).
+  `DELETE /profile/delete/me/` deleted the row directly: no tombstone, no
+  session revocation, no outbox effect, so consumer caches and stateless
+  validators kept honoring the subject's tokens until they expired. Both paths
+  now run one transaction: privileged-action audit row, tombstone, session
+  revocation, durable outbox effects (new for admin deletion too), and the
+  `user.deleted` event.
+- **An administrator's deletion of a Google account bans its Google identity**
+  (`N18`, decision `D-j`). Deletion removed the row, the tombstone is keyed by
+  the old user id, and the next Google login provisioned a fresh account for
+  the same `sub`. An admin deletion of another GOOGLE account now records a
+  block keyed by the SHA-256 of `google:<sub>` (the `sub` itself is never
+  stored), and that identity is refused (`refused_blocked`) until the audited
+  `google_identity_unblock` command lifts it. A user who deletes their own
+  account is not blocked and can sign in again as a new account; the old
+  account's tokens stay revoked by its tombstone.
+- **A failed Google token exchange no longer echoes its exception** (`N20`).
+  `Token exchange failed: {ex}` and `Authentication error: {ex}` became fixed
+  details; the exception type and the upstream status go to the server log
+  only. A missing `id_token` keeps its own `400` instead of being rewrapped as
+  a `500`.
+- **A password change signs every session out** (`ACCT-G5`, decision `D-c`).
+  `PATCH /profile/me/password/` replaced the hash and left every session and
+  refresh token alive, so a thief holding a session kept it after the owner
+  changed the password. The change now bumps `auth_generation`, revokes every
+  session — the caller's included — and enqueues the durable outbox effects,
+  in the same transaction as the new hash. It is logged as
+  `event=password.changed user_id=<id> actor=self` (never the password or the
+  hash).
+- **An administrator's password set revokes too.** A `password` sent to
+  `PATCH /users/update/{user_id}/` was hashed and saved with no generation bump
+  and no revocation. It now counts as an authorization transition like a role
+  or email change: the target's sessions are revoked, the response reports
+  `revocation_enqueued: true`, and the existing `edit` audit row is written,
+  plus an `event=password.changed … actor=admin actor_id=<id>` log line.
+- **What "revokes every session" covers depends on `TOKEN_MODE`** (`N25`).
+  For a password change, an email change, a role change, a deactivation, a
+  deletion, and the remediation, the database revocation is immediate:
+  `jti-status` denies the sessions at once, and so do the issuer's refresh and
+  its sensitive routes, in every mode (below). In `hybrid` and `stateless`,
+  the issuer's other routes still accept an issued access token until it
+  expires (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 30). `stateful` is required
+  for immediate revocation everywhere.
+- **The issuer refuses superseded access tokens in `stateful`** (`N69`). The
+  issuer's `get_current_user` checked only the Redis JTI blacklist, which
+  holds the access token of an account's latest login only: an account keeps
+  one session row, and each login overwrites it. So an access token from an
+  earlier login stayed valid on issuer routes after a password change or a
+  remediation, though `jti-status` already refused it. Every
+  issuer-authenticated request in `stateful` now applies the database decision
+  `jti-status` uses, keyed by subject and JTI: the tombstone, the session row
+  holding that JTI, an active owner whose stored role and flag are consistent,
+  and the current `auth_generation`. A refused token answers
+  `401 Session revoked`; an unreachable database answers `503`, never an
+  acceptance. The Redis blacklist stays an accelerator, so a Redis outage does
+  not weaken the decision. `jti-status` answers are unchanged.
+- **Sensitive routes decide every token freshly, in every mode.** Password
+  change, profile and email update, self-deletion, API-key creation, the admin
+  API-key routes, admin user create (`/users/new_user/`, `/users/signup/`),
+  update and delete, and the audit-log purge apply the `stateful` decision in
+  `hybrid` too. In `stateless`, which keeps no session rows, they compare the
+  token's new `gen` claim with the owner's current `auth_generation` and
+  `is_active`; a token without `gen` is refused.
+- **Refresh is bound to the account's generation in every mode** (`N70`). In
+  `stateless` the refresh route checked no allowlist, lineage, or rotation, and
+  the refresh token carried no generation, so a stolen refresh token kept
+  minting successors after a password change or a reset. Access and refresh
+  tokens now carry `gen`, and a refresh whose `gen` is not the owner's current
+  generation is refused (`401 Session revoked or superseded`) in every mode.
+- **Privileged changes are authorized from the stored account** (`N89`).
+  A route's dependency check is check-then-act, and the admin decisions (the
+  role matrix, self-promotion, the last-superuser rule, the audit `actor_role`)
+  used the role from the token's claims. A superadmin request held after its
+  dependency could commit a new superadmin after that superadmin's password
+  change, remediation, or demotion. Every sensitive route that writes now
+  re-decides its caller inside the transaction it commits: it locks the
+  policy row when the superuser set can change, then every user row it needs
+  in one statement ordered by id, then re-applies the decision above on the
+  locked rows. The locked row's `role`, `is_superuser`, and `is_active` replace
+  the token's claims for every decision and for the audit row. A stale caller
+  gets `401`, a caller whose stored role no longer allows the change gets
+  `403`, and nothing is written: no row, no audit row, no outbox effect. The
+  audit-log purge re-decides before every batch. Admin session and API-key
+  revocation are exempt; a stale caller can only remove access there.
+- **Logout ends its own session family** (`N91`). Logout deleted the session
+  row only where its JTI equalled the presented access JTI, so a refresh that
+  rotated the row concurrently (another tab, a late response) left a live
+  session after logout. Sessions now record a family, started at login and kept
+  on every refresh (the `sid` claim), and logout deletes that family's row
+  under the owner's row lock whatever its current JTI, then revokes its JTIs
+  through the durable outbox. A newer login of the same account (another
+  family) is untouched.
+- **Logout no longer revokes another session's cookie** (`N100`). Logout
+  revoked the access JTI and the cookie's refresh JTI independently, and
+  discarded the cookie's subject, so a stale tab presenting an old access
+  token beside a newer login's shared cookie revoked the newer session. The
+  access token now decides whose family ends; a cookie of another account or
+  another family is neither revoked nor cleared. A matching cookie ends with
+  its family and is cleared.
+- **A credential change revokes API keys** (`N71`). Keys were revoked only on
+  deactivation, so a key created from a stolen session outlived the password
+  change, the email change, and the remediation meant to evict the thief. A
+  password change (self-service or administrator set), an applied email change
+  (self-service or administrator), and `google_link_remediation --scope
+  reported` now revoke every API key of the account, issuer-local and
+  audience-bound alike, in the same transaction. A role change keeps them.
+- **Key creation is serialized with those events** (`N78`). Creation takes the
+  owner's row lock, re-decides the caller's token under it, and holds it to the
+  commit, so a creation racing an event is refused or revoked, never left live.
+  The creation and the credential change start their transaction at that lock.
+  On MySQL and MariaDB, whose snapshot could otherwise predate it, this also
+  stops concurrent creations from exceeding `API_KEY_MAX_PER_USER`, and a
+  change that waited on a creation from failing with `503` on MariaDB.
+- **The fleet-wide remediation reaches every account** (`N79`). It enumerated
+  only accounts holding a session row, so it missed `stateless` token holders,
+  signed-out accounts, and accounts that only use API keys. `--scope
+  all-sessions` now bumps every account.
+- **Logins are serialized with refresh, logout, and every revocation**
+  (`N98`). An account keeps one session row. Refresh locked the account's row
+  before rotating it, but password login and the Google callback wrote it with
+  no lock. So a refresh could validate session A, a newer login commit
+  session B, and the refresh then overwrite B with A's rotation. A password
+  login also verified against a hash it had read before any lock, so it could
+  commit a session after a concurrent password change. Every writer of the
+  session row now locks the account's row first: password login, the Google
+  callback, refresh, logout, the credential and role events, remediation,
+  deletion, expired-session cleanup, and the administrator's and the Google
+  token session routes. The live row is always the later writer's. The
+  password check still runs before the lock, so login timing is unchanged.
+  Under the lock the login proceeds only if the account is still active, still
+  a password account, and still holds the checked hash at the same
+  `auth_generation`. Otherwise it gets the wrong-password answer (`400`, the
+  same detail), and the login rate-limit counter is not reset. The Google
+  callback re-checks its binding under the lock as well (refusal reason
+  `account_changed` when the account was deleted or rebound since it was
+  resolved), and runs that section off the event loop.
+- **Google sign-in sets its cookies when the code is exchanged** (`N97`). The
+  callback set the `access_token` and `refresh_token` cookies on its top-level
+  redirect, outside any ordering a client can apply, so a refresh of the
+  previous session still in flight in another tab could overwrite the new
+  cookie. The redirect now sets no cookie. The one-time code's payload (Redis,
+  single use, 60 s) carries the refresh token as well, and `POST
+  /google-api/exchange/` sets the refresh cookie on its own response.
+- **Google sign-in's refresh cookie matches the password login's** (`N128`).
+  The Google path set `refresh_token` with `SameSite=Lax`, where the password
+  login and refresh use `Strict`, and also set an `access_token` cookie that no
+  route reads, against the rule that an access token is never stored in a
+  cookie. The exchange now sets only `refresh_token`, with `HttpOnly`,
+  `SameSite=Strict`, `Secure` outside `local`, and the same `Max-Age`; the
+  access token stays in the response body.
+- **Re-authentication is throttled** (`N26`). `PATCH /profile/update/me/`
+  (email change) and `PATCH /profile/me/password/` ran the `current_password`
+  check unthrottled, so a stolen session could guess the password at hash
+  speed. Each attempt is now pre-charged, before the hash, to two windows: 5
+  per account and 20 per client IP per 15 minutes. Over either limit the
+  route answers **`429`** and computes no hash, so concurrent wrong guesses
+  cannot all reach it. A verified password resets the account window; the IP
+  window is never reset. With Redis down, the throttle follows
+  `RATE_LIMIT_FAILURE_MODE` (`503` when it fails closed).
+- **Rate-limit counters always expire** (`N47`). The login (per email and per
+  IP), refresh, Google exchange, superuser-probe, audit-log, audit-purge, and
+  API-key-purge limiters charged their counters with `INCR`, then `EXPIRE` on
+  the first hit: two round trips. A crash or a Redis error between them left a
+  counter with no TTL, a permanent lockout, in every release since `2.2.3`. One
+  Lua script, run by `EVAL` (which the compose ACLs already grant), now creates
+  each key with its TTL before incrementing it, and gives a TTL to a key the
+  old shape left without one. Thresholds and key names are unchanged.
+- **Forwarded headers are trusted from real proxies only** (`N54`, `N120`).
+  The login limiters took the client IP from `X-Forwarded-For` whatever the
+  connecting peer, and uvicorn rewrote the Google exchange limiter's address
+  with a rule of its own, which a client inside `172.16.0.0/12` could forge
+  even through Traefik. Any container on the API's network, or the image run
+  without its proxy, could rotate the header for a fresh per-IP budget. One
+  middleware now resolves the address for every limiter and log line: the
+  headers count only when the TCP peer is inside `TRUSTED_PROXY_IPS`, and the
+  client is then the `TRUSTED_PROXY_COUNT`-th entry from the right. Uvicorn
+  starts with `--no-proxy-headers`. **A deployment whose proxy is outside
+  `172.16.0.0/12` must add the proxy's address to `TRUSTED_PROXY_IPS`, or every
+  client shares the proxy's rate-limit budget.** The default still covers every
+  Docker bridge network, so a container on the API's network stays a trusted
+  peer until `TRUSTED_PROXY_IPS` is narrowed to the proxy's own address. Every
+  maintained stack now does that: Traefik is pinned to `172.16.0.2`
+  (`ipv4_address`; dynamic addresses come from `ip_range: 172.16.1.0/24`), and
+  `auth.env` sets `TRUSTED_PROXY_IPS=172.16.0.2/32`.
+- **The API-key purge is a sensitive route** (`N89`). `POST
+  /security/api-keys/purge` took the caller's role from the token's claims and
+  ran without the freshness decision, so a superadmin token that was
+  superseded, revoked, or demoted could still delete dead key rows (forensic
+  records) until it expired in `hybrid` and `stateless`. Like the audit-log
+  purge, it now refuses a stale token (`401`), re-decides the caller under its
+  row lock before every batch (`401`/`403`, nothing more deleted), and records
+  the stored role in its maintenance row.
+- **The email and the password can no longer change in one request**
+  (contract decision 9). For any actor and any target role, superusers and
+  self-edits included, `PATCH /users/update/{user_id}/` answers
+  **`400 email_password_change_combined`** when it would change the email and
+  set a password. Nothing is applied: no write, audit row, revocation, or
+  outbox row. An echoed unchanged email with a password is still accepted.
+- **Admin credential changes are serialized** (`N39`). An admin email or
+  password update now takes the user-row lock (`SELECT … FOR UPDATE`) and
+  re-reads the row, like a role change. The combined-change refusal is decided
+  against the locked row, and two concurrent credential changes can no longer
+  lose an `auth_generation` bump.
+- **A Google account has no password to change or set.** Both routes now
+  answer `403` (`Password operations are not available for this account`) for
+  an account whose stored provider is not PASSWORD. The admin route used to
+  trust the client-supplied `provider` field, so omitting it let an
+  administrator give a Google account a password. Every password write of an
+  existing account now goes through one service, `services/password.py`.
+
+### Changed
+
+- **Behavior change: Google sign-in's cookie arrives on the exchange.** The
+  `oauth-callback` redirect no longer sets `access_token` or `refresh_token`;
+  `POST /google-api/exchange/` sets `refresh_token` (`SameSite=Strict`, like
+  the password login) and no `access_token` cookie: the access token is in
+  the JSON body, as before. The body is otherwise unchanged: the refresh
+  token is stripped from it, as the `code_challenge` already was. A client
+  stores the cookie only when it sends the exchange with credentials, as the
+  published `astro-auth-m8` client does (`credentials: "include"`). A client
+  that never called the exchange got no tokens before either. No shipped
+  client or service reads an `access_token` cookie.
+- **Behavior change: integrations must create new API keys after their owner
+  changes the password or the email**, or an administrator does it for them.
+  Revoked keys are not restored.
+- **Behavior change: `google_link_remediation`.** `--scope reported` also
+  revokes the reported accounts' API keys. `--scope all-sessions` signs out
+  every account, not only those with a session row, and a repeat signs them out
+  again (it is no longer a no-op). `stateless` keeps no session rows, so there
+  `--scope reported` finds no account and `all-sessions` is the only eviction.
+- **Behavior change: password accounts lose Google sign-in.** A user who
+  signed into a PASSWORD account with Google must now use the password. The
+  account itself is unchanged. `python -m auth_user_service.scripts.google_link_report`
+  lists the affected accounts by id (read-only). The README runbook
+  *Google sign-in refused for a password account* covers the follow-up.
+- **Behavior change: Google configuration is validated at startup.**
+  `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` must be set together (`N23`).
+  With them, `GOOGLE_OAUTH_REDIRECT_URI` is required: an absolute URL with a
+  host and no fragment, and `https` unless `ENVIRONMENT=local` (`N23`). A
+  deployment that relied on the derived callback, set only one credential, or
+  used an `http` callback outside `local` no longer starts until it is fixed.
+- **Behavior change: `PATCH /profile/update/me/` requires `current_password`
+  to change the email of a PASSWORD account, refuses it for a GOOGLE account,
+  and signs the caller out when it applies.** A client that changes the email
+  must send the password and then sign in again; its session is revoked like
+  after an expiry.
+- **Behavior change: `PATCH /profile/me/password/` signs the caller out when
+  it applies.** The response is still `200` with the same message. The access
+  token stops working at once in `stateful`, and on the sensitive routes in
+  every mode; on the other routes of `hybrid` and `stateless` it works until
+  it expires (see the token mode bullet above). The refresh is refused at once
+  in every mode. The client signs in again with the new password, as after an
+  expiry. A GOOGLE account now gets `403` instead of `400 Incorrect password`.
+- **Behavior change: in `stateful`, a newer login ends the earlier one at the
+  issuer.** An account keeps one session row, so a login on another browser or
+  device ends the earlier one's session; `jti-status` consumers already
+  refused its token, and now the issuer does too. A refresh likewise ends the
+  access token it replaces. The earlier browser signs in again.
+- **Behavior change: in `stateless`, every session signs in again once after
+  the upgrade.** Tokens issued before `2.4.0` carry no `gen`, so the sensitive
+  routes and refresh refuse them. In `stateful` and `hybrid` a pre-upgrade
+  refresh token is still accepted (its session row decides) until it expires.
+- **Behavior change: a caller whose stored account changed is refused on
+  privileged writes.** A token whose claims still say superadmin while the
+  stored row no longer does now gets `403` (or `401` when the change revoked
+  its session) on the admin routes and the audit-log purge.
+- **Behavior change: logout.** `POST /login/logout/` answers `200` without a
+  `refresh_token` cookie (it answered `401`). When the access token does not
+  verify, a valid cookie ends its own family. A cookie of another account or
+  another family is left in place, not cleared. Logout no longer needs Redis:
+  with Redis down it deletes the session row and leaves the blacklist and
+  allowlist effects in the outbox, instead of answering `503`;
+  `SESSION_WRITE_FAILURE_MODE` now applies to a database failure. In
+  `stateless` logout only clears the caller's own cookie: the refresh token
+  lives until it expires, as before.
+- **Behavior change: `429` on re-authentication.** Both routes above answer
+  `429` once the account or the client IP is over its re-authentication
+  window, before any password check.
+- **Behavior change: `400 email_password_change_combined`** on
+  `PATCH /users/update/{user_id}/`, see Security. The published admin panels
+  echo the unchanged email, so editing one field still works; an
+  administrator who edits both at once gets the error.
+- **Behavior change: `TRUSTED_PROXY_IPS` is an application setting.** The
+  start script used to pass it to uvicorn's `--forwarded-allow-ips`. The app
+  now reads and validates it at startup, with the same default
+  (`172.16.0.0/12`; an empty value still means the default). `*` and anything
+  that is not an IP address or CIDR are refused, so a deployment that set
+  `TRUSTED_PROXY_IPS=*` no longer starts until it lists its proxies. An image
+  started with a custom command must pass `--no-proxy-headers` to uvicorn.
+- **Behavior change: a refused Google callback redirects** (`N21`). The
+  callback is a top-level navigation from Google, so a refusal or an exchange
+  failure ended on a raw JSON page on the API origin. When the OAuth session
+  names a target (it passed the redirect policy when stored), the callback now
+  answers `303` to `<redirect_target>#auth_error=google_signin_failed`, one
+  generic code for every failure. Without a trusted target it stays the
+  generic JSON error. A client treats the missing `auth_code` as a failed
+  sign-in; rendering the code is up to the client.
+- Every Google refusal carries the same detail
+  (`Google sign-in could not be completed for this account.`). The reason
+  goes to a `WARNING` log line
+  (`event=google_login.refused reason=… user_id=…`, never the email or `sub`)
+  and to `oauth_attempts_total{provider="google", result="refused_<reason>"}`.
+  The reasons are `email_unverified`, `subject_missing`, `email_in_use`,
+  `subject_mismatch`, `inactive`, `blocked`, `provisioning_conflict`, and
+  `account_changed`.
+- A new Google account's email is normalized before the collision lookup and
+  stored normalized. Its `email_verified` is always `true`, because only a
+  verified Google email gets this far.
+- **Compose stacks pinned to `tepochtli/fa-auth-m8:2.4.0`**: `hardened_m8`
+  (base + `production`) and `vault_dev_m8`, with `README.md`, `DOCKERHUB.md`
+  and the stack READMEs. Their `auth.env` templates set `TRUSTED_PROXY_IPS`,
+  which a `2.3.0` image refuses at startup.
+
+### Fixed
+
+- **Errors on the Google callback keep their own status.** The app's error
+  handler redirected every HTTP error under `oauth-callback` to a
+  `google_auth_login` route that does not exist, so each one came back as a
+  `500`, and it also wrote the error text into the session cookie. The
+  callback now returns JSON errors like every other route, or the `303` above.
+- **Two concurrent first logins for the same new Google `sub` no longer
+  `500`** (`N22`). The loser of the unique-constraint race rolls back and
+  resolves once more by `sub`, entering the winner's account; any other
+  conflict is a refusal.
+- `PATCH /profile/update/me/` with `"email": null` leaves the email unchanged
+  instead of failing on the non-nullable column.
+- `vault_dev_m8/auth.env.example`: the commented `GOOGLE_OAUTH_REDIRECT_URI`
+  was an `http` URL, which the stack's `ENVIRONMENT=staging` refuses at
+  startup. It is now the stack's `https` callback, with the rule beside it.
+- The other local `auth.env.example` files gave the Google callback as
+  `/api/v1/google-auth/oauth-callback/`, but those stacks mount the service
+  under `API_PREFIX=/user`, and Traefik routes `/api` to its own dashboard. The
+  example is now `http://localhost:8000/user/google-auth/oauth-callback/`.
+- Env templates: `LOGIN_IP_RATE_LIMIT_REQUESTS` and
+  `API_KEY_INTROSPECTION_ANTIABUSE_PER_MINUTE` are documented in every
+  `auth.env` template and the README. The production templates gain the rate
+  limits, the Redis TLS keys, and the Google block (with the mandatory
+  `https` callback), and
+  `vault_dev_m8/auth.env.prod_example` gains the hardened production posture
+  it lacked: `STRICT_PRODUCTION_MODE`, `ALLOWED_HOSTS`, `SESSION_COOKIE_SECURE`,
+  the fail-closed degradation policy, proxy trust, and the event stream.
+
+### Added
+
+- `auth_user_service.scripts.google_link_report`: a read-only operator report
+  of the non-GOOGLE accounts whose session shows a Google sign-in, with
+  superadmins listed separately. It exits `1` when any account is affected.
+  The list is a lower bound: an account keeps one session row, and a later
+  password login clears the Google evidence from it.
+- `auth_user_service.scripts.google_link_remediation`: the audited eviction
+  command above. `--scope reported` (default, `--confirm
+  REVOKE-GOOGLE-LINKED-SESSIONS`) revokes the report's accounts, which are a
+  **lower bound** (see the report below); `--scope all-sessions`
+  (`--confirm REVOKE-ALL-SESSIONS`) revokes every account and is the only
+  **full-fleet guarantee**. It keeps API keys unless `--include-api-keys` is
+  given, with its own token `--confirm REVOKE-ALL-SESSIONS-AND-API-KEYS`. It
+  logs `last_user_id` per batch and resumes with `--after-user-id`. Both scopes
+  take `--actor` and `--reason` and log ids and counts only; `reported` is
+  idempotent. What an issued token still does afterwards depends on
+  `TOKEN_MODE` (Security, above). The README adds the runbook to follow after a
+  database restore.
+- `auth_user_service.scripts.google_identity_unblock`: lifts the Google
+  identity block of an admin-deleted account, by that account's id
+  (`--user-id`, `--actor`, `--reason`). Idempotent.
+- Table `auth_identity_block` (`identity_digest` primary key, `user_id`
+  without a foreign key, `created_at`), with an additive revision in the
+  `postgres_m8`, `rs256_m8`, `quickstart_m8`, and `metrics_m8` chains. A stack
+  that generates its own migrations needs one new revision for it.
+- Token claims `gen` (the owner's `auth_generation`) and `sid` (the session
+  family; not issued in `stateless`) in access and refresh tokens. The
+  published SDK's validators ignore extra claims, so consumers parse these
+  tokens unchanged.
+- Column `auth_client_session.session_family` (nullable `VARCHAR(64)`), with
+  an additive revision in the `postgres_m8`, `rs256_m8`, `quickstart_m8`, and
+  `metrics_m8` chains. A row written before the upgrade has none; its logout
+  falls back to the JTI match until it expires. A stack that generates its own
+  migrations needs one new revision for it.
+- `PATCH /profile/update/me/` request field `current_password` (optional,
+  8–128 characters, never stored).
+- Setting `TRUSTED_PROXY_IPS` (comma-separated CIDRs or IPs, default
+  `172.16.0.0/12`), set to the pinned Traefik address (`172.16.0.2/32`) in
+  every maintained stack's `auth.env` template.
+- Test layer `redis_integration` (a real Redis container with the stacks' own
+  ACL; `pytest -m redis_integration tests/integration/redis`), excluded from
+  the default run like Layer B: limiter TTLs, fault injection, and concurrent
+  re-authentication.
+
+---
+
 ## [2.3.0] - 2026-12-06
 
 Minor release: cascades `auth-sdk-m8` 3.3.0 and `fastapi-m8` 4.7.0, and lets a

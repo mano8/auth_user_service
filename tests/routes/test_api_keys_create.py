@@ -22,6 +22,7 @@ from sqlmodel import select
 from auth_sdk_m8.schemas.base import ApiKeyAccessMode
 from auth_user_service.db_models.api_keys import ApiKey, ApiKeyAudience, ApiKeyCreate
 from auth_user_service.routes.api_keys import create_api_key
+from tests.utils.fresh import fresh_user
 
 _PERMITTED = frozenset({"example-api", "prompt-engine-m8"})
 
@@ -39,7 +40,7 @@ def permitted_audiences():
 def _create(db_session, user, **body):
     return create_api_key(
         session=db_session,
-        current_user=user,
+        current_user=fresh_user(db_session, user),
         body=ApiKeyCreate(**body),
     )
 

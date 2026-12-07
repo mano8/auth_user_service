@@ -43,7 +43,11 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
     networks:
-      - m8_app_network
+      m8_app_network:
+        # Fixed address: the auth service trusts X-Forwarded-For only from
+        # this peer (TRUSTED_PROXY_IPS=172.16.0.2/32 in auth.env), so no
+        # sibling container can choose its own client IP (N120).
+        ipv4_address: 172.16.0.2
 
   # One-shot data-directory owner fix, same pattern as cert-init above.
   # Unlike the Debian-based mysql/postgres images, mariadb:*-ubi declares
@@ -206,12 +210,15 @@ networks:
     # private space that Docker allocates per-bridge on ANY host, independent of the
     # machine's own LAN — this pin is portable, NOT tied to this machine. Host ->
     # published-port traffic is SNATed to the gateway (172.16.0.1), which the
-    # dashboard allowlist trusts as "localhost"; sibling containers keep their own
-    # 172.16.0.x addresses and are NOT trusted there.
+    # dashboard allowlist trusts as "localhost"; sibling containers get 172.16.1.x addresses
+    # (ip_range below) and are NOT trusted there.
     # If 172.16.0.0/16 is already in use on a given host (e.g. a corporate VPN),
     # change both lines below to another free RFC1918 block and update the matching
     # CIDRs (gateway + subnet) in traefik/dynamic_conf.yml.
     ipam:
       config:
         - subnet: 172.16.0.0/16
+          # Dynamic addresses come from 172.16.1.0/24 only, so the pinned
+          # Traefik address (172.16.0.2) is never handed to another container.
+          ip_range: 172.16.1.0/24
           gateway: 172.16.0.1

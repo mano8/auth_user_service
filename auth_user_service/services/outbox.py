@@ -102,6 +102,47 @@ def _event_id(
     return f"{user_id}:{auth_generation}:{effect_type}:{digest}"
 
 
+def _blacklist_row(
+    uid: UUID, auth_generation: int, target: RevocationTarget, digest: str
+) -> RevocationOutbox:
+    """One ``blacklist`` row: blacklist the access JTI, drop its refresh entry.
+
+    The payload carries the JTI and its own expiry, so no expiry is ever lost
+    to aggregation.
+    """
+    return RevocationOutbox(
+        user_id=uid,
+        auth_generation=auth_generation,
+        effect_type=EFFECT_BLACKLIST,
+        target_digest=digest,
+        payload={
+            "jti": target.jti,
+            "expires_at": _as_aware_utc(target.expires_at).isoformat(),
+        },
+        status=STATUS_PENDING,
+    )
+
+
+def _per_jti_publish_row(
+    uid: UUID, auth_generation: int, target: RevocationTarget, digest: str
+) -> RevocationOutbox:
+    """One ``publish`` row carrying the v2 session-revoked event for one JTI."""
+    return RevocationOutbox(
+        user_id=uid,
+        auth_generation=auth_generation,
+        effect_type=EFFECT_PUBLISH,
+        target_digest=digest,
+        payload=SessionRevokedEvent(
+            user_id=str(uid),
+            jti=target.jti,
+            auth_generation=auth_generation,
+            event_id=_event_id(uid, auth_generation, EFFECT_PUBLISH, digest),
+            version=EVENT_SCHEMA_V2,
+        ).model_dump(),
+        status=STATUS_PENDING,
+    )
+
+
 class OutboxController:
     """Enqueue revocation side effects as durable, transaction-neutral rows."""
 
@@ -127,18 +168,9 @@ class OutboxController:
         rows: list[RevocationOutbox] = []
 
         for target in targets:
-            digest = _digest_jti(target.jti)
             rows.append(
-                RevocationOutbox(
-                    user_id=UUID(uid),
-                    auth_generation=auth_generation,
-                    effect_type=EFFECT_BLACKLIST,
-                    target_digest=digest,
-                    payload={
-                        "jti": target.jti,
-                        "expires_at": _as_aware_utc(target.expires_at).isoformat(),
-                    },
-                    status=STATUS_PENDING,
+                _blacklist_row(
+                    UUID(uid), auth_generation, target, _digest_jti(target.jti)
                 )
             )
 
@@ -163,6 +195,45 @@ class OutboxController:
             )
         )
 
+        for row in rows:
+            session.add(row)
+        return rows
+
+    @staticmethod
+    def enqueue_session_end_effects(
+        session: Session,
+        *,
+        user_id: Union[UUID, str],
+        auth_generation: int,
+        targets: list[RevocationTarget],
+    ) -> list[RevocationOutbox]:
+        """Add the outbox rows for ending **one** session family (S1D, logout).
+
+        Unlike a role change, ending a session does not bump the generation, so
+        a second logout presenting the same JTI would hit the outbox's unique
+        key. Each JTI therefore gets one ``blacklist`` row (it also drops the
+        refresh allowlist entry) and one **per-JTI** ``publish`` row, and an
+        effect already recorded at this generation is skipped rather than
+        added twice. Transaction-neutral: the caller commits.
+        """
+        uid = UUID(str(user_id))
+        existing = {
+            (row.effect_type, row.target_digest)
+            for row in session.exec(
+                select(RevocationOutbox).where(
+                    col(RevocationOutbox.user_id) == uid,
+                    col(RevocationOutbox.auth_generation) == auth_generation,
+                )
+            ).all()
+        }
+        rows: list[RevocationOutbox] = []
+        for target in targets:
+            digest = _digest_jti(target.jti)
+            if (EFFECT_BLACKLIST, digest) not in existing:
+                rows.append(_blacklist_row(uid, auth_generation, target, digest))
+            if (EFFECT_PUBLISH, digest) not in existing:
+                rows.append(_per_jti_publish_row(uid, auth_generation, target, digest))
+            existing.update({(EFFECT_BLACKLIST, digest), (EFFECT_PUBLISH, digest)})
         for row in rows:
             session.add(row)
         return rows

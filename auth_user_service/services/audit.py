@@ -29,6 +29,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from collections.abc import Callable
 from enum import Enum
 from typing import Final, Optional, Union
 
@@ -258,6 +259,7 @@ def _sweep_expired_rows(
     batch: int,
     dialect: str,
     guarded: bool,
+    authorize: Optional[Callable[[Session], RoleType]] = None,
 ) -> int:
     """Batch-delete every row older than *horizon*; return the number removed.
 
@@ -266,10 +268,15 @@ def _sweep_expired_rows(
     after a commit means the deletes are being silently suppressed — that is a
     stall (:class:`AuditPurgeStalledError`), not an empty result, and detecting it
     is what stops this loop from spinning forever.
+
+    *authorize*, when given, runs at the start of every batch transaction, so
+    each batch commits under the actor lock it took (S1D).
     """
     removed = 0
     previous_ids: Optional[frozenset] = None
     while True:
+        if authorize is not None:
+            authorize(session)
         rows = _claim_purge_batch(session, horizon=horizon, batch=batch)
         if not rows:
             break
@@ -296,6 +303,7 @@ def purge_expired_audit_rows(
     actor_role: RoleType,
     batch_size: Optional[int] = None,
     now: Optional[datetime] = None,
+    authorize: Optional[Callable[[Session], RoleType]] = None,
 ) -> AuditPurgeResult:
     """Bulk-delete audit rows older than *window*; the sole removal path (3.5.1).
 
@@ -328,6 +336,11 @@ def purge_expired_audit_rows(
             ``settings.AUDIT_PURGE_BATCH_SIZE``.
         now: Override for the current time (tests only); defaults to the
             actual current UTC time.
+        authorize: Re-decides the actor inside each transaction the purge
+            commits — every batch and the maintenance row — and returns the
+            actor's **locked** role, which then replaces *actor_role* (S1D,
+            ``N89``). The route passes it; it raises to refuse a stale or
+            demoted actor, and nothing more is deleted.
 
     Returns:
         :class:`AuditPurgeResult` with the window and the total rows removed.
@@ -347,8 +360,11 @@ def purge_expired_audit_rows(
         batch=batch,
         dialect=dialect,
         guarded=dialect in _PURGE_GUARDED_DIALECTS,
+        authorize=authorize,
     )
 
+    if authorize is not None:
+        actor_role = authorize(session)
     record_privileged_action(
         session,
         actor_user_id=actor_user_id,

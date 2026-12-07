@@ -234,10 +234,12 @@ histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Default: 60 min |
 | `REFRESH_TOKEN_EXPIRE_MINUTES` | Default: 3600 min (60 h) |
 | `LOGIN_RATE_LIMIT_REQUESTS` | Default: 5 — max login attempts per window per email |
+| `LOGIN_IP_RATE_LIMIT_REQUESTS` | Default: 50 — max login attempts per window per client IP, across every email |
 | `LOGIN_RATE_LIMIT_WINDOW_MINUTES` | Default: 15 — login rate-limit window in minutes |
 | `REFRESH_RATE_LIMIT_REQUESTS` | Default: 10 — max refresh rotations per window per user |
 | `REFRESH_RATE_LIMIT_WINDOW_MINUTES` | Default: 5 — refresh rate-limit window in minutes |
 | `TRUSTED_PROXY_COUNT` | Default `1` — trusted proxy hops for real client IP extraction. Set to `0` if no proxy. |
+| `TRUSTED_PROXY_IPS` | Default `172.16.0.0/12` — forwarded headers are read only from a peer in these networks; any other peer is the client. Same chain as `TRUSTED_PROXY_COUNT`; `*` is refused. This stack sets `172.16.0.2/32`: Traefik's pinned address (`ipv4_address` in `docker-compose.yml`), so a sibling container cannot forge its client IP. The default trusts every Docker bridge. |
 | `METRICS_ENABLED` | `true` — exposes `/user/metrics` for Prometheus to scrape |
 | `AUTH_SERVICE_ROLE` | `issuer` — this service signs tokens |
 | `TOKEN_ISSUER` | `iss` claim (`https://auth.example.com`); identical in every consumer. Required when `TOKEN_STRICT_VALIDATION=true` |

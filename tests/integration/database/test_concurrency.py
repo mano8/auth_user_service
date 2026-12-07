@@ -40,6 +40,7 @@ from auth_user_service.db_models.security_policy import (
 )
 from auth_user_service.db_models.sessions import ClientSession, ClientSessionCreate
 from auth_user_service.db_models.users import User, UserUpdate
+from auth_user_service.services.actor_lock import lock_session_owner
 from auth_user_service.services.client_sessions import SessionController
 from auth_user_service.services.generation import GenerationController
 from auth_user_service.services.role_admin import (
@@ -51,6 +52,8 @@ from tests.integration.database._races import is_serialization_failure
 from tests.integration.database._factories import (
     issue_session,
     jti,
+    login_actor,
+    make_superuser,
     make_user,
     aware_utc,
 )
@@ -128,6 +131,10 @@ class TestLastSuperuserRace:
                 first = make_user(setup, role=RoleType.SUPERADMIN, is_superuser=True)
                 second = make_user(setup, role=RoleType.SUPERADMIN, is_superuser=True)
                 first_id, second_id = first.id, second.id
+                evidence = {
+                    first_id: login_actor(setup, first),
+                    second_id: login_actor(setup, second),
+                }
             revision_before = _policy_revision(clean_database)
 
             outcomes: list[str] = []
@@ -140,8 +147,7 @@ class TestLastSuperuserRace:
                     try:
                         change_user_authorization(
                             session=session,
-                            actor_id=user_id,
-                            actor_role=RoleType.SUPERADMIN,
+                            actor=evidence[user_id],
                             db_user=target,
                             user_in=UserUpdate(role=RoleType.READER),
                         )
@@ -193,25 +199,23 @@ class TestLastSuperuserRace:
 class TestConcurrentLoginDuringDowngrade:
     """A login racing a role change can never keep the superseded authority."""
 
-    def test_session_minted_against_a_superseded_generation_is_denied(
+    def test_a_login_that_read_before_the_downgrade_stamps_the_current_generation(
         self, clean_database: sa.Engine, second_engine: sa.Engine
     ) -> None:
         """The deterministic core: a stale in-flight login never gains authority.
 
-        The login path reads the owner, then stamps the session with the
-        generation it read. Here the downgrade commits in between, so one of two
-        things must happen — the engine refuses the stale write outright
-        (MariaDB answers ``1020 Record has changed since last read``), or the
-        session lands carrying the superseded generation and the
-        DB-authoritative decision denies it without any Redis involvement.
-        Either way the superseded authority is not usable, which is the
-        invariant; which of the two occurs is a dialect detail.
+        The login read the owner before the downgrade committed. Before S1F it
+        then stamped the session with the generation it had read, and only the
+        DB-authoritative decision denied it. Now every session writer locks the
+        owner first (S1F, ``N98``), restarting its read-only transaction as the
+        login route does, so the session is stamped from the **locked** row:
+        the current generation, and the session is the owner's live one.
         """
         with Session(clean_database) as setup:
             user = make_user(setup, role=RoleType.WRITER)
             user_id = user.id
+            admin = login_actor(setup, make_superuser(setup))
 
-        minted_generation: Optional[int] = None
         # The in-flight login has already read the pre-downgrade owner.
         with Session(second_engine) as login_session:
             stale_owner = login_session.get(User, user_id)
@@ -223,41 +227,34 @@ class TestConcurrentLoginDuringDowngrade:
                 assert target is not None
                 change_user_authorization(
                     session=admin_session,
-                    actor_id=uuid.uuid4(),
-                    actor_role=RoleType.SUPERADMIN,
+                    actor=admin,
                     db_user=target,
                     user_in=UserUpdate(role=RoleType.READER),
                 )
 
+            locked = lock_session_owner(login_session, user_id, from_new_snapshot=True)
+            assert locked is not None
             now = aware_utc()
-            try:
-                minted = SessionController.create_client_session(
-                    session=login_session,
-                    current_user=stale_owner,
-                    session_data=ClientSessionCreate(
-                        jwt_jti=jti("stale-login"),
-                        refresh_token_hash="r" * 64,
-                        jwt_expires_at=now + timedelta(hours=1),
-                        refresh_expires_at=now + timedelta(days=7),
-                    ),
-                )
-                minted_generation = minted.auth_generation
-            except Exception as exc:  # noqa: BLE001 — classified, then asserted
-                login_session.rollback()
-                assert is_serialization_failure(exc), (
-                    f"the stale login failed for an unexpected reason: {exc!r}"
-                )
+            minted = SessionController.create_client_session(
+                session=login_session,
+                owner=locked,
+                session_data=ClientSessionCreate(
+                    jwt_jti=jti("stale-login"),
+                    refresh_token_hash="r" * 64,
+                    jwt_expires_at=now + timedelta(hours=1),
+                    refresh_expires_at=now + timedelta(days=7),
+                ),
+            )
+            minted_generation = minted.auth_generation
 
         with Session(clean_database) as check:
-            if minted_generation is not None:
-                assert minted_generation == 1
+            owner = check.get(User, user_id)
+            assert owner is not None
+            assert minted_generation == owner.auth_generation == 2
             decision = GenerationController.decide_jti_status(
                 check, jti("stale-login"), user_id
             )
-            assert decision.active is False, (
-                "a session stamped with a superseded generation must be denied "
-                "from database state alone (3.5.1)"
-            )
+            assert decision.active is True
 
     def test_repeated_race_never_yields_a_live_stale_session(
         self, clean_database: sa.Engine, second_engine: sa.Engine
@@ -274,6 +271,9 @@ class TestConcurrentLoginDuringDowngrade:
             with Session(clean_database) as setup:
                 user = make_user(setup, role=RoleType.WRITER)
                 user_id = user.id
+                admin_user = make_superuser(setup)
+                admin_id = admin_user.id
+                admin = login_actor(setup, admin_user)
             race_jti = jti(f"race-{attempt}")
 
             def downgrade() -> None:
@@ -283,8 +283,7 @@ class TestConcurrentLoginDuringDowngrade:
                     try:
                         change_user_authorization(
                             session=session,
-                            actor_id=uuid.uuid4(),
-                            actor_role=RoleType.SUPERADMIN,
+                            actor=admin,
                             db_user=target,
                             user_in=UserUpdate(role=RoleType.READER),
                         )
@@ -300,8 +299,7 @@ class TestConcurrentLoginDuringDowngrade:
                             assert again is not None
                             change_user_authorization(
                                 session=retry,
-                                actor_id=uuid.uuid4(),
-                                actor_role=RoleType.SUPERADMIN,
+                                actor=admin,
                                 db_user=again,
                                 user_in=UserUpdate(role=RoleType.READER),
                             )
@@ -312,9 +310,15 @@ class TestConcurrentLoginDuringDowngrade:
                     assert owner is not None
                     now = aware_utc()
                     try:
+                        # The login route's order (S1F): restart the read-only
+                        # transaction, then lock the owner before the write.
+                        locked = lock_session_owner(
+                            session, user_id, from_new_snapshot=True
+                        )
+                        assert locked is not None
                         SessionController.create_client_session(
                             session=session,
-                            current_user=owner,
+                            owner=locked,
                             session_data=ClientSessionCreate(
                                 jwt_jti=race_jti,
                                 refresh_token_hash="r" * 64,
@@ -337,26 +341,24 @@ class TestConcurrentLoginDuringDowngrade:
                     select(ClientSession).where(col(ClientSession.jwt_jti) == race_jti)
                 ).first()
                 if surviving is not None:
+                    # Serialized on the owner lock (S1F): a login that wrote
+                    # before the downgrade was deleted by it, and one that
+                    # wrote after it was stamped from the locked row. So no
+                    # surviving row can carry a superseded generation.
+                    assert surviving.auth_generation == owner.auth_generation, (
+                        f"attempt {attempt}: a session survived with a "
+                        "superseded generation"
+                    )
                     decision = GenerationController.decide_jti_status(
                         check, race_jti, user_id
                     )
-                    # A surviving row is only usable if its stamped generation
-                    # is the owner's current one. A row minted against the
-                    # superseded generation may well survive the delete (it did
-                    # not exist when the delete ran) — the generation, not the
-                    # row's existence, is what revokes it.
-                    if surviving.auth_generation == owner.auth_generation:
-                        assert decision.active is True
-                    else:
-                        assert decision.active is False, (
-                            f"attempt {attempt}: a session stamped with a "
-                            "superseded generation was still accepted"
-                        )
+                    assert decision.active is True
 
             with Session(clean_database) as cleanup:
-                row = cleanup.get(User, user_id)
-                if row is not None:
-                    cleanup.delete(row)
+                for doomed in (user_id, admin_id):
+                    row = cleanup.get(User, doomed)
+                    if row is not None:
+                        cleanup.delete(row)
                 cleanup.commit()
 
 
@@ -379,6 +381,12 @@ class TestConcurrentRoleChanges:
         with Session(clean_database) as setup:
             first_id = make_user(setup, role=RoleType.WRITER).id
             second_id = make_user(setup, role=RoleType.WRITER).id
+            # One actor per task: the race is about distinct subjects, not a
+            # shared actor row.
+            actors = {
+                first_id: login_actor(setup, make_superuser(setup)),
+                second_id: login_actor(setup, make_superuser(setup)),
+            }
         revision_before = _policy_revision(clean_database)
 
         def demote(engine: sa.Engine, user_id: uuid.UUID) -> None:
@@ -389,8 +397,7 @@ class TestConcurrentRoleChanges:
                     try:
                         change_user_authorization(
                             session=session,
-                            actor_id=uuid.uuid4(),
-                            actor_role=RoleType.SUPERADMIN,
+                            actor=actors[user_id],
                             db_user=target,
                             user_in=UserUpdate(role=RoleType.READER),
                         )

@@ -6,7 +6,7 @@ This module defines the database models and schemas for client sessions,
 import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
-from sqlalchemy import BigInteger
+from sqlalchemy import BigInteger, String
 from sqlmodel import Column, Field, ForeignKey, Relationship, SQLModel, Uuid
 from auth_sdk_m8.schemas.base import AuthProviderType
 from auth_sdk_m8.models.shared import TimestampMixin
@@ -178,6 +178,16 @@ class ClientSession(ClientSessionBase, SQLModel, table=True):
         ),
         description="Owner's authorization generation at issuance; NULL/absent "
         "is treated as revoked (3.5.1).",
+    )
+
+    # Session family (S1D, N91): random at each login and kept on every
+    # rotation, so logout ends the presented credential's family whatever its
+    # current JTI, and never another login's. Additive and nullable: a row
+    # written before the upgrade has none, and its tokens carry no ``sid``.
+    session_family: Optional[str] = Field(
+        default=None,
+        sa_column=Column("session_family", String(64), nullable=True),
+        description="Session family: random at login, kept on rotation (S1D).",
     )
 
     user: "User" = Relationship(

@@ -133,7 +133,7 @@ auth_user_service reads secret/data/app → injects into CommonSettings
 | redis_cache | redis:8.8.0-alpine | `127.0.0.1:6379` |
 | prometheus | ubuntu/prometheus:3.11-26.04_stable | `127.0.0.1:9090` |
 | grafana | grafana/grafana:13.1.0 | `127.0.0.1:3000` |
-| auth_user_service | [tepochtli/fa-auth-m8:2.3.0](https://hub.docker.com/r/tepochtli/fa-auth-m8) | via Traefik at `/user` |
+| auth_user_service | [tepochtli/fa-auth-m8:2.4.0](https://hub.docker.com/r/tepochtli/fa-auth-m8) | via Traefik at `/user` |
 | fastapi_full | local build | via Traefik at `/fastapi` |
 
 ---
@@ -544,10 +544,12 @@ Dev-mode Vault UI. Log in with `VAULT_DEV_TOKEN` from `.env`. Use it to inspect 
 | `TOKEN_AUDIENCE` | auth.env | `aud` claim (`https://api.example.com`); identical in every consumer. Required when `TOKEN_STRICT_VALIDATION=true` |
 | `TOKEN_STRICT_VALIDATION` | auth.env | Secure-by-default `true`; enforces an exact `iss`/`aud` match and boot fails closed unless both are set |
 | `LOGIN_RATE_LIMIT_REQUESTS` | auth.env | Max login attempts per window per email (default: 5) |
+| `LOGIN_IP_RATE_LIMIT_REQUESTS` | auth.env | Max login attempts per window per client IP, across every email (default: 50) |
 | `LOGIN_RATE_LIMIT_WINDOW_MINUTES` | auth.env | Login rate-limit window in minutes (default: 15) |
 | `REFRESH_RATE_LIMIT_REQUESTS` | auth.env | Max refresh rotations per window per user (default: 10) |
 | `REFRESH_RATE_LIMIT_WINDOW_MINUTES` | auth.env | Refresh rate-limit window in minutes (default: 5) |
 | `TRUSTED_PROXY_COUNT` | auth.env | Trusted proxy hops for real client IP extraction (default: 1). Set to `0` if no proxy in front. |
+| `TRUSTED_PROXY_IPS` | auth.env | Peers whose forwarded headers are trusted (default: `172.16.0.0/12`); any other peer is the client. Same chain as `TRUSTED_PROXY_COUNT`; `*` is refused. This stack sets `172.16.0.2/32`: Traefik's pinned address (`ipv4_address` in `docker-compose.yml`), so a sibling container cannot forge its client IP. The default trusts every Docker bridge. |
 
 ### `api.env` — consumer service
 

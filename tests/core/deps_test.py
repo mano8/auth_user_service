@@ -23,6 +23,17 @@ from auth_sdk_m8.schemas.base import Period, RoleType
 from auth_sdk_m8.schemas.user import UserModel
 
 
+@pytest.fixture(autouse=True)
+def _session_is_current():
+    """These tests cover the JWT and Redis checks; the DB decision is current.
+
+    The stateful DB-authoritative decision (S1D) has its own suite
+    (``tests/security/test_issuer_freshness.py``).
+    """
+    with patch("auth_user_service.core.deps.principal_is_fresh", return_value=True):
+        yield
+
+
 def _make_valid_token(user_id: str | None = None) -> str:
     """Create a signed access token that passes TokenValidator validation."""
     import re
@@ -67,7 +78,7 @@ class TestGetCurrentUser:
             patch("auth_user_service.core.deps.RedisSessionManager") as mock_cls,
         ):
             mock_cls.return_value.is_blacklisted.return_value = False
-            result = get_current_user(token=token)
+            result = get_current_user(session=MagicMock(), token=token)
 
         assert isinstance(result, UserModel)
         assert result.email == "dep_test@example.com"
@@ -84,13 +95,13 @@ class TestGetCurrentUser:
         ):
             mock_cls.return_value.is_blacklisted.return_value = True
             with pytest.raises(HTTPException) as exc_info:
-                get_current_user(token=token)
+                get_current_user(session=MagicMock(), token=token)
 
         assert exc_info.value.status_code == 401
 
     def test_invalid_token_raises_403(self):
         with pytest.raises(HTTPException) as exc_info:
-            get_current_user(token="this.is.not.a.valid.jwt")
+            get_current_user(session=MagicMock(), token="this.is.not.a.valid.jwt")
 
         assert exc_info.value.status_code == 403
 
@@ -103,7 +114,7 @@ class TestGetCurrentUser:
         ):
             mock_cfg.TOKEN_MODE = "hybrid"
             mock_cfg.is_stateful = False
-            result = get_current_user(token=token)
+            result = get_current_user(session=MagicMock(), token=token)
 
         mock_get_redis.assert_not_called()
         assert isinstance(result, UserModel)
@@ -119,7 +130,7 @@ class TestGetCurrentUser:
             mock_cfg.is_stateful = True
             mock_cfg.effective_failure_mode.return_value = "fail_closed"
             with pytest.raises(HTTPException) as exc_info:
-                get_current_user(token=token)
+                get_current_user(session=MagicMock(), token=token)
 
         assert exc_info.value.status_code == 503
 
@@ -134,7 +145,7 @@ class TestGetCurrentUser:
             mock_cfg.is_stateful = True
             mock_cfg.effective_failure_mode.return_value = "fail_open"
             mock_cfg.is_active = True
-            result = get_current_user(token=token)
+            result = get_current_user(session=MagicMock(), token=token)
 
         assert isinstance(result, UserModel)
 
@@ -154,7 +165,7 @@ class TestGetCurrentUser:
             mock_cfg.is_stateful = True
             mock_cfg.effective_failure_mode.return_value = "fail_open"
             mock_cfg.is_active = True
-            get_current_user(token=token)
+            get_current_user(session=MagicMock(), token=token)
 
         mock_metrics.degraded_decision_total.labels.assert_called_once_with(
             control="access_revocation", mode="fail_open", reason="redis_unavailable"
@@ -191,7 +202,7 @@ class TestGetCurrentUser:
         ):
             mock_cls.return_value.is_blacklisted.return_value = False
             with pytest.raises(HTTPException) as exc_info:
-                get_current_user(token=token)
+                get_current_user(session=MagicMock(), token=token)
 
         assert exc_info.value.status_code == 403
 
@@ -341,7 +352,7 @@ class TestGetCurrentUserMetrics:
             patch("auth_user_service.core.deps._get_metrics", return_value=mock_m),
             pytest.raises(HTTPException),
         ):
-            get_current_user(token="not.a.valid.jwt")
+            get_current_user(session=MagicMock(), token="not.a.valid.jwt")
 
         mock_m.token_validation_failures_total.labels.assert_called_once_with(
             reason="invalid"
@@ -360,7 +371,7 @@ class TestGetCurrentUserMetrics:
             pytest.raises(HTTPException) as exc_info,
         ):
             mock_cls.return_value.is_blacklisted.return_value = True
-            get_current_user(token=token)
+            get_current_user(session=MagicMock(), token=token)
 
         assert exc_info.value.status_code == 401
         mock_m.token_validation_failures_total.labels.assert_called_once_with(
@@ -398,7 +409,7 @@ class TestGetCurrentUserMetrics:
             pytest.raises(HTTPException) as exc_info,
         ):
             mock_cls.return_value.is_blacklisted.return_value = False
-            get_current_user(token=token)
+            get_current_user(session=MagicMock(), token=token)
 
         assert exc_info.value.status_code == 403
         mock_m.token_validation_failures_total.labels.assert_called_once_with(

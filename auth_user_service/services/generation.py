@@ -142,6 +142,35 @@ class JtiStatusDecision:
 _INACTIVE_JTI_STATUS: Final[JtiStatusDecision] = JtiStatusDecision(active=False)
 
 
+def _session_row_of(
+    session: Session, user_id: uuid.UUID, jti: str, *, lock: bool
+) -> Optional[ClientSession]:
+    """The subject's session row holding *jti*, with a locking read on request."""
+    statement = select(ClientSession).where(
+        col(ClientSession.user_id) == user_id,
+        col(ClientSession.jwt_jti) == jti,
+    )
+    if lock:
+        statement = statement.with_for_update()
+    return session.exec(statement).first()
+
+
+def _canonical_active_owner(
+    session: Session, user_id: uuid.UUID, owner: Optional[User]
+) -> Optional[User]:
+    """*user_id*'s row if it is active with a consistent role/flag pair, else ``None``.
+
+    A given *owner* row of that id (already locked by the caller) is reused.
+    """
+    if owner is None or owner.id != user_id:
+        owner = session.get(User, user_id)
+    if owner is None or not owner.is_active:
+        return None
+    if not privilege_claims_are_consistent(owner.role, owner.is_superuser):
+        return None
+    return owner
+
+
 class GenerationController:
     """DB-facing operations over the authorization generation and tombstones.
 
@@ -213,40 +242,47 @@ class GenerationController:
         )
 
     @staticmethod
-    def decide_jti_status(
-        session: Session, jti: str, expected_user_id: uuid.UUID
+    def decide_session_status(
+        session: Session,
+        *,
+        user_id: uuid.UUID,
+        jti: str,
+        owner: Optional[User] = None,
+        lock: bool = False,
     ) -> JtiStatusDecision:
-        """DB-authoritative subject-bound v2 JTI-status decision (3.5.2).
+        """The one DB-authoritative session decision, keyed ``(user_id, jti)`` (S1D).
 
         Evaluates the ordered algorithm and returns one generic inactive result
         for every failing cause — deletion tombstone, missing/revoked session,
-        subject mismatch, missing/inactive/claim-inconsistent owner, and stale
-        generation. Only a current session owned by *expected_user_id* behind a
-        canonical, active, current-generation owner is active; that result
-        carries the owner id and current generation for cache tagging. The Redis
-        blacklist step and the ``503``-on-DB-unavailable rule are the route's,
-        composed around this database-authoritative decision — the generation
+        missing/inactive/claim-inconsistent owner, and stale generation. Only a
+        session row of *user_id* holding *jti*, behind a canonical, active,
+        current-generation owner, is active; that result carries the owner id
+        and current generation.
+
+        The row is found through the subject (``ix_auth_client_session_user_id``;
+        ``jwt_jti`` has no index in any chain), so a JTI owned by another subject
+        is simply not found. Every caller composes this one decision: the v2
+        ``/private/v1/jti-status`` route, the issuer's ``stateful``
+        ``get_current_user``, the ``CurrentUserFresh`` dependency, and
+        :func:`~auth_user_service.services.actor_lock.lock_fresh_actor`. The
+        last passes the *owner* row it already locked and asks for a locking
+        read of the session row (*lock*), so on MySQL/MariaDB ``REPEATABLE
+        READ`` the decision sees the latest committed state. The Redis
+        blacklist and the ``503``-on-DB-unavailable rule are the callers'; the
         decision itself never falls open.
         """
         # 1. Durable deletion tombstone → every token for the subject is revoked.
-        if GenerationController.subject_is_tombstoned(session, expected_user_id):
+        if GenerationController.subject_is_tombstoned(session, user_id):
             return _INACTIVE_JTI_STATUS
-        # 2. Session row missing or explicitly revoked.
-        client_session = session.exec(
-            select(ClientSession).where(col(ClientSession.jwt_jti) == jti)
-        ).first()
+        # 2. The subject's session row holding this JTI: missing or revoked.
+        client_session = _session_row_of(session, user_id, jti, lock=lock)
         if client_session is None or client_session.revoked:
             return _INACTIVE_JTI_STATUS
-        # 3. Session owner differs from the asserted subject.
-        if client_session.user_id != expected_user_id:
+        # 3. Owner missing, inactive, or holding a claim-inconsistent pair.
+        owner = _canonical_active_owner(session, user_id, owner)
+        if owner is None:
             return _INACTIVE_JTI_STATUS
-        # 4. Owner missing, inactive, or holding a claim-inconsistent pair.
-        owner = session.get(User, client_session.user_id)
-        if owner is None or not owner.is_active:
-            return _INACTIVE_JTI_STATUS
-        if not privilege_claims_are_consistent(owner.role, owner.is_superuser):
-            return _INACTIVE_JTI_STATUS
-        # 5. Session generation stale relative to the owner's current generation.
+        # 4. Session generation stale relative to the owner's current generation.
         if is_session_generation_stale(
             client_session.auth_generation, owner.auth_generation
         ):
@@ -255,6 +291,22 @@ class GenerationController:
             active=True,
             user_id=owner.id,
             auth_generation=owner.auth_generation,
+        )
+
+    @staticmethod
+    def decide_jti_status(
+        session: Session, jti: str, expected_user_id: uuid.UUID
+    ) -> JtiStatusDecision:
+        """DB-authoritative subject-bound v2 JTI-status decision (3.5.2).
+
+        The v2 ``/private/v1/jti-status`` answer, rewired onto
+        :meth:`decide_session_status` with the asserted subject (S1D). Its
+        answers are unchanged: a JTI whose row belongs to another subject was
+        an inactive "subject mismatch" and is now an inactive "not found" —
+        the same generic result.
+        """
+        return GenerationController.decide_session_status(
+            session, user_id=expected_user_id, jti=jti
         )
 
     @staticmethod

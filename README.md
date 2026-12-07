@@ -108,11 +108,11 @@ The `TOKEN_MODE` column in the table above controls how tokens are validated acr
 
 | Mode | Redis for JWT | Instant revocation | Google OAuth | Best for |
 | ---- | ------------- | ------------------ | ------------ | -------- |
-| `stateless` | No | ✗ | ✗ | Maximum scalability, no revocation needed |
-| `hybrid` | Refresh only | Refresh tokens only | ✓ | Balance: scalable access + revocable refresh |
+| `stateless` | No | Sensitive routes and refresh, on an account change only | ✗ | Maximum scalability, no revocation needed |
+| `hybrid` | Refresh only | Refresh tokens and sensitive routes | ✓ | Balance: scalable access + revocable refresh |
 | `stateful` | Yes (every request) | ✓ | ✓ | Instant logout guarantee, highest security |
 
-`stateless` disables Google OAuth (PKCE requires Redis). `hybrid` leaves a stolen access token valid until expiry after logout; use `stateful` if instant revocation is required.
+`stateless` disables Google OAuth (PKCE requires Redis). `hybrid` leaves a stolen access token valid on the non-sensitive routes until expiry after logout; use `stateful` if instant revocation is required. See [Revocation and token modes](#revocation-and-token-modes).
 
 ---
 
@@ -128,17 +128,17 @@ All routes are prefixed with `API_PREFIX` (default `/user`).
 | well-known | GET | `/.well-known/jwks.json` | — | JWKS endpoint (RS256/ES256 public key; `{"keys":[]}` for HS256) |
 | login | POST | `/login/access-token` | — | Email/password login — returns access token, sets refresh cookie |
 | login | POST | `/login/refresh-token/` | — | Refresh access token from HttpOnly cookie |
-| login | POST | `/login/logout/` | JWT | Revoke session, blacklist JTI, clear cookie |
+| login | POST | `/login/logout/` | JWT | End the caller's session family, clear its own cookie ([Logout](#logout)) |
 | login | POST | `/login/test-token/` | JWT | Validate access token, return current user |
 | google-api | GET | `/google-api/login-url/` | — | Return Google OAuth2 authorization URL (native-app PKCE flow) |
-| google-api | POST | `/google-api/exchange/` | — | One-time auth code exchange for tokens (PKCE verified, GETDEL atomic) |
-| google-auth | GET | `/google-auth/oauth-callback/` | — | Google OAuth2 PKCE callback — exchange code, create/update user |
+| google-api | POST | `/google-api/exchange/` | — | One-time auth code exchange for tokens (PKCE verified, GETDEL atomic); sets the `access_token` and `refresh_token` cookies |
+| google-auth | GET | `/google-auth/oauth-callback/` | — | Google OAuth2 PKCE callback — exchange code, create/update user; sets no cookie |
 | profile | GET | `/profile/get/me/` | JWT | Read own profile |
-| profile | PATCH | `/profile/update/me/` | JWT | Update own profile (`email`, `full_name`, `avatar` only — explicit allowlist) |
-| profile | PATCH | `/profile/me/password/` | JWT | Change own password |
+| profile | PATCH | `/profile/update/me/` | JWT | Update own profile (`email`, `full_name`, `avatar` only — explicit allowlist). An email change needs `current_password`; each attempt is throttled per account and per client IP (`429`) before the password is checked |
+| profile | PATCH | `/profile/me/password/` | JWT | Change own password (PASSWORD accounts only; revokes every session, the caller's included — see [Password change](#password-change) for what that means per token mode). Each attempt is throttled per account and per client IP (`429`) before `current_password` is checked |
 | profile | DELETE | `/profile/delete/me/` | JWT | Delete own account (cascades to the user's sessions, API keys, and rate-limit rows) |
 | api-keys | GET | `/profile/api-keys/verify` | X-API-Key | Validate key header, enforce rate limits, return key metadata |
-| api-keys | POST | `/profile/api-keys/` | JWT | Create API key — plaintext returned once, never stored. Optional `access_mode` (`read_only`/`read_write`) and `audiences` (introspection consumer ids) are fixed at issuance (§3.11–§3.12); `409` on an invalid/ineligible audience |
+| api-keys | POST | `/profile/api-keys/` | JWT | Create API key — plaintext returned once, never stored. Optional `access_mode` (`read_only`/`read_write`) and `audiences` (introspection consumer ids) are fixed at issuance (§3.11–§3.12); `409` on an invalid/ineligible audience. Revoked again by a [credential change](#revoked-by-credential-events) |
 | api-keys | GET | `/profile/api-keys/` | JWT | List own API keys (metadata only) |
 | api-keys | GET | `/profile/api-keys/{key_id}` | JWT | Get single key metadata |
 | api-keys | DELETE | `/profile/api-keys/{key_id}` | JWT | Revoke API key |
@@ -155,7 +155,7 @@ All routes are prefixed with `API_PREFIX` (default `/user`).
 | users | POST | `/users/new_user/` | superuser | Create user with password |
 | users | POST | `/users/signup/` | superuser | Register user (no password set) |
 | users | GET | `/users/get/{user_id}/` | superuser | Get user by ID |
-| users | PATCH | `/users/update/{user_id}/` | superuser | Update user (role/`is_active` changes run under the superuser-set lock: revoke sessions, bump the auth generation, enqueue revocation to the durable outbox, and — on deactivation — revoke the user's API keys; returns `200` with `auth_generation` + `revocation_enqueued`; `409 last_superuser_required` if it would remove the last active superuser; `403` on self-promotion) |
+| users | PATCH | `/users/update/{user_id}/` | superuser | Update user (role/`is_active` changes run under the superuser-set lock: revoke sessions, bump the auth generation, enqueue revocation to the durable outbox, and — on deactivation, an email change, or a password set — revoke the user's API keys; returns `200` with `auth_generation` + `revocation_enqueued`; `409 last_superuser_required` if it would remove the last active superuser; `403` on self-promotion). An email or password change takes the user-row lock; `400 email_password_change_combined` when one request would change the email **and** set a password (an echoed unchanged email is accepted) |
 | users | DELETE | `/users/delete/{user_id}/` | superuser | Delete user (cascades to the user's sessions, API keys, and rate-limit rows; `409 last_superuser_required` if it would remove the last active superuser; self-deletion allowed subject to that rule) |
 | dashboard | GET | `/dashboard/users/activity/` | JWT | All-user activity stats (monthly) |
 | dashboard | GET | `/dashboard/users/activity/current/` | JWT | Own activity stats (monthly) |
@@ -354,7 +354,7 @@ auth_user_service:
 
 # With this:
 auth_user_service:
-  image: tepochtli/fa-auth-m8:2.3.0   # pin to a specific release for production
+  image: tepochtli/fa-auth-m8:2.4.0   # pin to a specific release for production
 ```
 
 All env files, volumes, labels, and `depends_on` entries remain unchanged —
@@ -504,9 +504,9 @@ Or use `bash init.sh` in any asymmetric stack — it generates the correct key t
 | -------- | -------- | ----------- |
 | `FIRST_SUPERUSER` | yes | Email of the bootstrap superuser — used only on first run |
 | `FIRST_SUPERUSER_PASSWORD` | yes | Password of the bootstrap superuser — used only on first run |
-| `GOOGLE_CLIENT_ID` | no | Google OAuth2 client ID |
-| `GOOGLE_CLIENT_SECRET` | no | Google OAuth2 client secret |
-| `GOOGLE_OAUTH_REDIRECT_URI` | no | Fixed backend callback URI for native-app PKCE OAuth. Must match Google Console exactly. Defaults to auto-derived from request URL when empty. |
+| `GOOGLE_CLIENT_ID` | no | Google OAuth2 client ID. Set it together with `GOOGLE_CLIENT_SECRET`, or neither — startup fails with only one. |
+| `GOOGLE_CLIENT_SECRET` | no | Google OAuth2 client secret. Set it together with `GOOGLE_CLIENT_ID`. |
+| `GOOGLE_OAUTH_REDIRECT_URI` | when Google is set | Fixed backend callback URI for native-app PKCE OAuth. Must match Google Console exactly: an absolute URL with a host and no fragment, and `https` unless `ENVIRONMENT=local`. **Required whenever the Google credentials are set** — startup fails without it. It is never derived from the request `Host`. |
 | `OAUTH_ALLOWED_REDIRECT_SCHEMES` | no | URI scheme(s) accepted as `redirect_target` at `/google-api/login-url/` (default `chrome-extension://`). Add `https://` only for trusted web clients; add `http://` only for local development. |
 | `OAUTH_ALLOWED_REDIRECT_PREFIXES` | no | Optional full-URI prefix allowlist. Required for `http://` and `https://` redirects to pin trusted callback origins; optional for native public-client schemes. Plain HTTP is limited to localhost and rejected in production/staging. |
 | `CORS_ALLOWED_ORIGIN_SCHEMES` | no | Scheme-level CORS origins for native-app `fetch()` calls (e.g. `chrome-extension://`). |
@@ -548,7 +548,7 @@ The database is the source of revocation correctness. Redis blacklist entries, o
 
 | Path | Authoritative persistence | Accelerator |
 | ---- | ------------------------- | ----------- |
-| Logout | Session row deleted (`revoke_session_jti`, then the idempotent `delete_session_by_jti`) | Access-JTI blacklist, refresh allowlist revoke, per-JTI event |
+| Logout | The caller's session-family row deleted under the owner's row lock, whatever its current JTI (a refresh that raced the logout cannot keep it alive); a newer login is untouched | Durable outbox: access-JTI blacklist + refresh allowlist revoke per JTI, per-JTI event |
 | Individual session revocation (`revoke_session_jti`) | Session row deleted and committed **before** any Redis write | Access-JTI blacklist + per-JTI event |
 | Administrative revocation (`DELETE /sessions/delete/{id}/`, `/sessions/delete-by-user/{user_id}/`) | Session row(s) deleted and committed | Blacklist + refresh revoke + per-JTI (single) or user-wide (bulk) event |
 | Refresh rotation | The user's session row is re-stamped with the new JTI and the owner's current generation, so the superseded JTI matches no row | Refresh-store `rotate` (atomic swap) |
@@ -595,7 +595,7 @@ Controls what happens to each security control when Redis is unavailable. All se
 | -------- | ------- | ----------- |
 | `AUTH_STRICT_MODE` | `false` | When `true`, overrides all per-control modes to `fail_closed` |
 | `REFRESH_VALIDATION_FAILURE_MODE` | `fail_closed` | Refresh allowlist check unavailable → `fail_closed`: 503 \| `fail_open`: skip check |
-| `SESSION_WRITE_FAILURE_MODE` | `fail_closed` | Token revocation on logout fails → `fail_closed`: 503 \| `fail_open`: silent skip |
+| `SESSION_WRITE_FAILURE_MODE` | `fail_closed` | Logout cannot end the session in the database → `fail_closed`: 503 \| `fail_open`: silent skip |
 | `RATE_LIMIT_FAILURE_MODE` | `fail_open` | Rate limiter unavailable → `fail_closed`: 503 \| `fail_open`: skip check |
 | `ACCESS_REVOCATION_FAILURE_MODE` | `fail_open` | Access token blacklist check unavailable → `fail_closed`: 503 \| `fail_open`: skip |
 
@@ -611,10 +611,15 @@ Controls the fixed-window rate limits applied to the login and refresh-token end
 | -------- | ------- | ----------- |
 | `LOGIN_RATE_LIMIT_REQUESTS` | `5` | Max login attempts per window per email before 429 |
 | `LOGIN_RATE_LIMIT_WINDOW_MINUTES` | `15` | Brute-force window in minutes |
+| `LOGIN_IP_RATE_LIMIT_REQUESTS` | `50` | Max login attempts per window per client IP, across every email (same window). Keep it above the per-email limit so a shared NAT is not locked out; the IP is the one `TRUSTED_PROXY_IPS` resolves |
 | `REFRESH_RATE_LIMIT_REQUESTS` | `10` | Max refresh token rotations per window per user |
 | `REFRESH_RATE_LIMIT_WINDOW_MINUTES` | `5` | Churn-prevention window in minutes |
 
 A startup warning is logged if the effective rate (requests ÷ window) exceeds 5 req/min for login or 20 req/min for refresh. When Redis is unavailable, behaviour falls back to `RATE_LIMIT_FAILURE_MODE`.
+
+The re-authentication throttle on `PATCH /profile/update/me/` (email change) and `PATCH /profile/me/password/` has fixed thresholds in this release, no setting: 5 attempts per account and 20 per client IP per 15 minutes, charged **before** `current_password` is checked (see [Password change](#password-change)).
+
+Every fixed-window counter — login (per email and per IP), refresh, Google code exchange, re-authentication, and the `/security` routes — is charged by one Redis Lua script that creates each key **with** its TTL before incrementing it, so no failure can leave a counter without an expiry (a permanent lockout under the older `INCR`-then-`EXPIRE` shape). The script runs by `EVAL`, which the maintained compose ACLs grant (`+eval`); `EVALSHA` and `SCRIPT` are not needed. Every limiter keys on the client address from [the one resolver](#running-behind-a-reverse-proxy-real-client-ip).
 
 ### API Key Rate Limiting
 
@@ -627,6 +632,7 @@ A startup warning is logged if the effective rate (requests ÷ window) exceeds 5
 | `API_KEY_DEFAULT_LIMIT_MONTH` | no | `200000` | Default requests per month |
 | `API_KEY_MAX_PER_USER` | no | `10` | Maximum API keys a user may create |
 | `API_KEY_MAX_AUDIENCES` | no | `3` | Maximum introspection audiences bindable to a single API key (§3.12) |
+| `API_KEY_INTROSPECTION_ANTIABUSE_PER_MINUTE` | no | `600` | Per-consumer cap on `/private` API-key introspection calls per minute: bounds how fast one internal consumer can probe keys, without touching the per-key counters |
 
 ### Observability
 
@@ -676,8 +682,8 @@ masquerading as production.
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
 | `API_BIND_IP` | `127.0.0.1` | Host IP Traefik binds port 9000 to. Set to `0.0.0.0` for LAN/public exposure |
-| `TRUSTED_PROXY_COUNT` | `1` | Number of trusted reverse-proxy hops in front of this service. Used to extract the real client IP from `X-Forwarded-For` (leftmost entry). Set to `0` to ignore XFF entirely (no proxy in front). |
-| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | CIDR(s) Uvicorn trusts as reverse-proxy source for `X-Forwarded-For` |
+| `TRUSTED_PROXY_COUNT` | `1` | Number of trusted reverse-proxy hops in front of this service. The real client is the `TRUSTED_PROXY_COUNT`-th `X-Forwarded-For` entry **from the right** (each proxy appends the peer it saw). Set to `0` to ignore the forwarded headers entirely (no proxy in front). |
+| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | CIDRs or IPs (comma-separated) of the proxies whose forwarded headers are trusted. The headers are read only when the **connecting peer** is inside one of them; any other peer is the client itself. Validated at startup; `*` is refused; empty means the default. Must describe the same proxy chain as `TRUSTED_PROXY_COUNT`. The default trusts every Docker bridge, so narrow it to the proxy's own address: the maintained stacks pin Traefik and set `172.16.0.2/32` |
 | `STRICT_PRODUCTION_MODE` | `false` | When `true`, enforce production-grade checks (e.g. secure cookies) even in non-production environments |
 
 ---
@@ -693,10 +699,10 @@ Behaviour when Redis is down is controlled by the [Auth Degradation Policy](#aut
 | `TOKEN_MODE` | Login | Refresh | Logout | Google OAuth |
 | ------------ | ----- | ------- | ------ | ------------ |
 | `stateless` | ✅ unaffected | ✅ unaffected | ✅ unaffected | ❌ 503 (PKCE requires Redis) |
-| `hybrid` | ✅ works, rate limiting skipped | ❌ 503 (`REFRESH_VALIDATION_FAILURE_MODE=fail_closed`) | ❌ 503 (`SESSION_WRITE_FAILURE_MODE=fail_closed`) | ❌ 503 |
-| `stateful` | ✅ works, rate limiting skipped | ❌ 503 (`REFRESH_VALIDATION_FAILURE_MODE=fail_closed`) | ❌ 503 (`SESSION_WRITE_FAILURE_MODE=fail_closed`) | ❌ 503 |
+| `hybrid` | ✅ works, rate limiting skipped | ❌ 503 (`REFRESH_VALIDATION_FAILURE_MODE=fail_closed`) | ✅ works: the session row is deleted, the Redis effects wait in the outbox | ❌ 503 |
+| `stateful` | ✅ works, rate limiting skipped | ❌ 503 (`REFRESH_VALIDATION_FAILURE_MODE=fail_closed`) | ✅ works: the session row is deleted, the Redis effects wait in the outbox | ❌ 503 |
 
-Set `REFRESH_VALIDATION_FAILURE_MODE=fail_open` and `SESSION_WRITE_FAILURE_MODE=fail_open` to restore the previous fail-open behaviour (tokens accepted without allowlist check; logout silently skips revocation).
+Set `REFRESH_VALIDATION_FAILURE_MODE=fail_open` to restore the previous fail-open refresh (tokens accepted without allowlist check). Logout needs only the database: in `stateful` the issuer refuses the logged-out access token from the deleted row, and `jti-status` does too, before the outbox reaches Redis. A database failure during logout follows `SESSION_WRITE_FAILURE_MODE` (`503` when it fails closed).
 
 In `stateful`/`hybrid` mode with Redis down, the `/health/` endpoint reflects `effective_mode: stateless_degraded` and a `CRITICAL` log is emitted at startup.
 
@@ -766,11 +772,32 @@ GET {API_PREFIX}/health/
 
 ### Running behind a reverse proxy (real client IP)
 
-Requires a coordinated three-layer setup:
+The client address that every rate limiter and log line uses comes from one place: the app's
+`TrustedProxyMiddleware` (`core/client_ip.py`), the outermost middleware. Uvicorn starts with
+`--no-proxy-headers`, so it never rewrites the address with a rule of its own. The **connecting
+peer decides trust**:
 
-1. **Traefik** — add `forwardedHeaders.trustedIPs` to each entrypoint in `traefik.yml` (strips client-supplied `X-Forwarded-For`, prevents IP spoofing).
-2. **Uvicorn** — the startup script reads `TRUSTED_PROXY_IPS` (default `172.16.0.0/12`) and passes it via `--proxy-headers --forwarded-allow-ips`. Never use `*`.
-3. **Application** — `_client_ip()` reads the leftmost `X-Forwarded-For` value, which is trustworthy only because layers 1 and 2 have been configured. Set `TRUSTED_PROXY_COUNT=0` in `auth.env` to bypass XFF entirely (no proxy in front of FastAPI).
+1. **Traefik** — add `forwardedHeaders.trustedIPs` to each entrypoint in `traefik.yml` (strips
+   client-supplied `X-Forwarded-For`, prevents IP spoofing at the edge).
+2. **Application** — `X-Forwarded-For` and `X-Forwarded-Proto` are read only when the TCP peer is
+   inside `TRUSTED_PROXY_IPS` (default `172.16.0.0/12`, every Docker bridge network). The client is
+   then the `TRUSTED_PROXY_COUNT`-th entry from the right; a shorter chain or an entry that is not
+   an IP falls back to the peer. Any peer **outside** `TRUSTED_PROXY_IPS` is the client itself,
+   whatever headers it sends. `TRUSTED_PROXY_COUNT=0` ignores the headers entirely (no proxy in
+   front).
+
+**Narrow `TRUSTED_PROXY_IPS` to the proxy's own address.** The default, `172.16.0.0/12`, covers
+every Docker bridge network, so with it every container on the API's network — a consumer service,
+an exporter, a compromised sidecar — is a trusted peer and can still choose its own client IP with
+`X-Forwarded-For`, getting a fresh per-IP rate-limit budget (per-email and per-account limits
+still hold). The maintained stacks therefore pin Traefik to `172.16.0.2` (`ipv4_address`, with
+dynamic addresses kept in `ip_range: 172.16.1.0/24` so no other container can take it) and set
+`TRUSTED_PROXY_IPS=172.16.0.2/32` in `auth.env`. A deployment with its own proxy lists that
+proxy's address. `TRUSTED_PROXY_COUNT` and `TRUSTED_PROXY_IPS` must describe the same proxy chain;
+a proxy outside `TRUSTED_PROXY_IPS` makes every client share the proxy's address and its
+rate-limit budget. Uvicorn's own rule (the rightmost address outside the trusted range) is
+deliberately not used: a client whose own address is inside the trusted range, common on LANs,
+would be skipped as a proxy and a forged entry used instead.
 
 ### Content Security Policy and response headers (production only)
 
@@ -817,6 +844,7 @@ placeholder fails closed immediately.
 - `EVENT_SIGNING_KEY` is set when `EVENT_SIGNING_ENABLED=true` (the default).
 - `TOKEN_ISSUER` and `TOKEN_AUDIENCE` are set when `TOKEN_STRICT_VALIDATION=true` (the default).
 - `ACCESS_PUBLIC_KEY_FILE` or `JWKS_URI` is present for RS256/ES256.
+- `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set together, and then `GOOGLE_OAUTH_REDIRECT_URI` is set and uses `https` unless `ENVIRONMENT=local`.
 
 | Setting | SDK default | Dev / local | `hardened_m8` | Production overlay |
 | --- | --- | --- | --- | --- |
@@ -857,6 +885,306 @@ paths, production checklist, and incident response playbooks).
 For the complete cross-layer table including fastapi-m8 consumer defaults, see the
 [auth-sdk-m8 Defaults by layer](https://github.com/mano8/auth-sdk-m8#defaults-by-layer) section.
 
+### Google sign-in identity binding
+
+A Google login enters an account only through the Google identity it is bound to,
+`(provider=GOOGLE, oauth_user_id=<Google sub>)`. The email Google asserts never selects an
+account. There is no implicit linking between Google and password identities:
+
+- Google must assert `email_verified: true`, to create an account or to enter one.
+- A new Google identity whose email already belongs to another account is refused. That covers a
+  PASSWORD account (the first superuser included) and a Google account bound to a different `sub`.
+- A disabled (`is_active=false`) account is refused before any token or session is issued.
+- A Google identity whose account an administrator deleted is blocked (see
+  [Account deletion and Google identities](#account-deletion-and-google-identities)).
+- An existing Google user keeps signing in by `sub`, even after their Google address changes.
+- Two concurrent first logins for the same new `sub` never fail with a `500`: the loser enters
+  the winner's account.
+- The binding is checked again under the account's row lock before the session is written, so an
+  account deleted, rebound, disabled, or blocked after it was looked up is refused
+  (`account_changed`, `inactive`, `blocked`). That locked section runs off the event loop.
+
+The callback's redirect carries only the one-time code, in the URL fragment, and sets **no**
+cookie. `POST /google-api/exchange/` checks the PKCE verifier, then sets the `refresh_token`
+cookie on its own response, with the password login's attributes (`HttpOnly`, `SameSite=Strict`,
+`Secure` outside `local`), so the client orders it with its other cookie-changing requests. The
+access token travels in the JSON body only, as for a password login; no access-token cookie is
+set. The body never carries the refresh token or the `code_challenge`. A client stores the cookie
+only when it sends the exchange with credentials (`credentials: "include"`).
+
+Every refusal carries the same detail (`Google sign-in could not be completed for this account.`),
+so the response does not reveal which rule fired. The callback is a top-level navigation from
+Google, so when its OAuth session names a `redirect_target` (checked against the redirect policy
+when it was stored), any refusal or exchange failure answers `303` to
+`<redirect_target>#auth_error=google_signin_failed` — one generic code. Without a target it
+answers the generic JSON `400`. A failed token exchange never echoes its exception text; the
+exception type and upstream status go to the server log only. The reason goes to a `WARNING` log line
+(`event=google_login.refused reason=<reason> user_id=<id or ->`) and to the
+`oauth_attempts_total{provider="google", result="refused_<reason>"}` counter. The reasons are
+`email_unverified`, `subject_missing`, `email_in_use`, `subject_mismatch`, `inactive`, `blocked`,
+`provisioning_conflict` and `account_changed`. The log never contains the email, the Google `sub`, or a token.
+
+A GOOGLE account cannot change its email through `PATCH /profile/update/me/` (`403`); see
+[Email change](#email-change).
+
+#### Runbook: Google sign-in refused for a password account
+
+Up to `2.2.3`, a Google login entered any account whose email matched, including PASSWORD
+accounts. Users who signed in that way lose Google sign-in with this release and must use their
+password (the account, its data and its password are unchanged).
+
+1. List them. The report is read-only and prints user ids only:
+
+   ```bash
+   docker compose exec auth python -m auth_user_service.scripts.google_link_report
+   ```
+
+   It exits `1` when at least one account is affected, and lists any superadmin separately. The
+   report is a **lower bound**: an account keeps one session row, and a later password login
+   clears the Google evidence from it.
+2. Tell each affected user to sign in with their password, or to use their existing
+   password-reset process if they no longer know it. Treat a listed superadmin as a priority: its
+   Google sign-in was the path `N1` made exploitable.
+3. Do not "fix" an account by switching its `provider` to `GOOGLE` or by writing an
+   `oauth_user_id` by hand. Linking identities is deliberately unsupported. An account needs
+   exactly one sign-in method.
+4. Watch `oauth_attempts_total{result="refused_email_in_use"}` after the upgrade. A burst for the
+   same `user_id` in the log means someone is trying a Google identity against a password
+   account.
+
+#### Runbook: evict the sessions obtained through the implicit link
+
+Refusing new Google logins evicts nobody: a session and refresh token obtained through the old
+email match stay valid until they expire, and an API key created from that session outlives
+both. Run the remediation **right after deploying** this
+release, after saving the report output from step 1 above (the remediation deletes the session
+rows the report reads, so a later report comes back clean):
+
+```bash
+docker compose exec auth python -m auth_user_service.scripts.google_link_remediation \
+  --confirm REVOKE-GOOGLE-LINKED-SESSIONS --actor <who> --reason <why>
+```
+
+For each reported account it bumps `auth_generation`, deletes the session rows, and enqueues the
+durable outbox effects (Redis blacklist of each access JTI, user-wide v2 `session-revoked` event
+for consumer caches), as a role change does, and **revokes every API key of the account**, as a
+password change does. `jti-status` denies those sessions at once, the affected users sign in again
+with their password, and they create new API keys. What else stops working at once
+depends on `TOKEN_MODE` (see [Revocation and token modes](#revocation-and-token-modes)): the
+refresh tokens and the sensitive routes refuse them in every mode; only `stateful` also refuses
+the issued access tokens on every other route, while in `hybrid` and `stateless` those routes
+accept them until they expire.
+
+`--scope reported` (the default) is a **lower bound**: it covers only the accounts the report
+finds, and the report misses an account whose Google evidence a later password login overwrote.
+An access token whose row a later password login replaced is already refused by `jti-status` and
+stays wire-valid for stateless validation only until its own expiry.
+
+`stateless` keeps no session rows, so there the report, and with it `--scope reported`, **finds no
+account**: `--scope all-sessions` is the only eviction in that mode.
+
+`--scope all-sessions` is the only **full-fleet guarantee**: it covers **every account**, with or
+without a session row, without relying on that evidence (everyone signs in again):
+
+```bash
+docker compose exec auth python -m auth_user_service.scripts.google_link_remediation \
+  --scope all-sessions --confirm REVOKE-ALL-SESSIONS --actor <who> --reason <why>
+```
+
+It keeps API keys unless you ask for them, because revoking them breaks every integration of every
+user. **Ask for them wherever a session obtained through the link could have created a key and you
+cannot bound who or when:**
+
+```bash
+docker compose exec auth python -m auth_user_service.scripts.google_link_remediation \
+  --scope all-sessions --include-api-keys --confirm REVOKE-ALL-SESSIONS-AND-API-KEYS \
+  --actor <who> --reason <why>
+```
+
+Each of the three forms needs its own `--confirm` token; a mismatch exits `2` and touches nothing,
+and so do `--include-api-keys` and `--after-user-id` with `--scope reported`. The command logs the
+actor, the reason, the scope, account ids and counts — never an email, `sub`, token, JTI, or API
+key.
+
+Each account is revoked in its own transaction. A repeat of `--scope reported` finds nothing left
+to revoke. A repeat of `--scope all-sessions` is safe but **signs everyone out again**. Accounts
+are processed in batches, and each batch logs `last_user_id`; after an interruption, resume with
+the same command plus `--after-user-id <last_user_id>`.
+
+### Revocation and token modes
+
+Wherever this README says that a password change, an email change, a deletion, or the remediation
+"revokes every session", the database revocation is immediate and authoritative: `jti-status`
+denies the sessions at once, and consumers that follow it or the `session-revoked` event evict
+their caches. What the issuer itself still accepts until expiry depends on `TOKEN_MODE`:
+
+| `TOKEN_MODE` | Issued access token, sensitive routes | Issued access token, other routes | Refresh token |
+| --- | --- | --- | --- |
+| `stateful` | refused at once | refused at once | refused at once |
+| `hybrid` | refused at once | **valid until it expires** (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 30) | refused at once |
+| `stateless` | refused at once | **valid until it expires** | refused at once |
+
+In `stateful` every issuer-authenticated request is decided from the database: the token's session
+row (looked up by subject and JTI), the owner's tombstone, `is_active`, and `auth_generation`. The
+Redis blacklist is only an accelerator, so a Redis outage does not weaken the decision, and an
+unreachable database answers `503`, never an acceptance.
+
+The **sensitive routes** decide every token freshly in every mode: `PATCH /profile/update/me/`,
+`PATCH /profile/me/password/`, `DELETE /profile/delete/me/`, `POST /profile/api-keys/`,
+`GET /api-keys/by-user/{user_id}/`, `POST /api-keys/revoke/{key_id}/`, `POST /users/new_user/`,
+`POST /users/signup/`, `PATCH /users/update/{user_id}/`, `DELETE /users/delete/{user_id}/`,
+`POST /security/audit-log/purge`, and `POST /security/api-keys/purge`. In `hybrid` they apply the `stateful` decision; in `stateless`,
+which keeps no session rows, they compare the token's `gen` claim with the owner's current
+`auth_generation` and `is_active`. A refused token answers `401 Session revoked`.
+
+Every route that **writes** something then re-decides its caller under the row lock, in the
+transaction it commits: the caller's stored role, `is_superuser`, and `is_active` — never the
+token's claims — authorize the change and name the actor in the audit log. A request already past
+its dependency when its caller's password changes, or the caller is remediated or demoted, writes
+nothing (`401`, or `403` when only the stored role changed).
+
+Refresh is bound to the generation in every mode: a refresh token issued before a password change,
+email change, role change, deactivation, remediation, or deletion is refused, so a stolen refresh
+token cannot chain past it. In `stateless`, where nothing else is tracked, a logout alone does not
+end the refresh token; it lives until it expires.
+
+**API keys.** A password change or set, an applied email change, and the `reported` remediation
+also revoke the account's API keys, in every token mode (see
+[Revoked by credential events](#revoked-by-credential-events)).
+
+**One session per account.** An account keeps one session row, and each login replaces it. In
+`stateful`, a login on another browser or device therefore ends the earlier one's session at the
+issuer, as `jti-status` consumers already did; that browser signs in again.
+
+**Every session writer takes the account's row lock first.** Password login, the Google callback,
+refresh, logout, the credential and role events, remediation, deletion, expired-session cleanup,
+and the session routes all lock the account's row (`SELECT … FOR UPDATE`) before they read or
+write its session row. So the live row is always the later writer's: a refresh of an older session
+can never overwrite a newer login. A password login checks the password before taking the lock,
+so its timing does not depend on contention; under the lock it proceeds only if the account still
+holds that password at the same `auth_generation`. A password change that committed in between
+makes it answer exactly like a wrong password.
+
+#### Runbook: after a database restore
+
+A restore brings back every session, refresh lineage, and API key revoked after the backup was
+taken. Before reopening a restored database, with client traffic still cut off:
+
+```bash
+docker compose exec auth python -m auth_user_service.scripts.google_link_remediation \
+  --scope all-sessions --confirm REVOKE-ALL-SESSIONS --actor <who> --reason <why>
+```
+
+When keys may have been revoked since the backup, or the gap is unknown, add `--include-api-keys`
+and use `--confirm REVOKE-ALL-SESSIONS-AND-API-KEYS` instead.
+
+In `stateless` that command is **not enough on its own**. A restore rewinds `auth_generation`, so
+the one bump can land on a generation that a token issued after the backup already carries, and
+`stateless` has no session row to refuse it. Also set a new `REFRESH_SECRET_KEY`, leaving
+`REFRESH_SECRET_KEY_OLD` unset, and keep traffic cut off until `ACCESS_TOKEN_EXPIRE_MINUTES` have
+passed since the issuer last ran before the restore.
+
+### Logout
+
+`POST /login/logout/` authenticates the caller with the access token and ends **its own session
+family**: the family starts at login (the `sid` claim), and every refresh keeps it. In `stateful`
+and `hybrid` logout deletes that family's session row whatever its current JTI, so a refresh that
+raced the logout from another tab cannot keep the session alive, and revokes its JTIs through the
+durable outbox. A newer login of the same account (another family) is untouched.
+
+The `refresh_token` cookie is decoded before anything is revoked:
+
+- no cookie, or a cookie of the same account and family: that family ends, and the cookie is
+  cleared;
+- a cookie of **another account, or another family of the same account** (a stale tab beside a
+  newer login's cookie): only the caller's own family ends; the cookie, its refresh token, and its
+  session are left intact, and the cookie is not cleared;
+- an access token that does not verify: a valid cookie ends its own family; nothing is revoked on
+  the strength of a token whose subject and family the request did not prove.
+
+Logout answers `200` in every case above, including without a cookie. A token issued before
+`2.4.0` carries no `sid`; its logout ends the session row holding its JTI until it expires. In
+`stateless` the issuer keeps no session, so logout only clears the cookie, and only when the cookie
+names the caller.
+
+### Email change
+
+The email decides who can recover an account, so `PATCH /profile/update/me/` treats a change of it
+as an identity change:
+
+- a PASSWORD account must send `current_password` with the new `email` (`400` when it is missing
+  or wrong). The password is checked with constant work **before** the new address is looked up,
+  so the `409` for an address in use only answers the account holder;
+- each `current_password` attempt is throttled, like the password change below (`429`);
+- a GOOGLE account cannot change its email (`403`): the address is Google's;
+- an applied change clears `email_verified`, bumps `auth_generation`, and revokes every session —
+  the caller's included — with the durable outbox effects (per token mode, see
+  [Revocation and token modes](#revocation-and-token-modes)). The client signs in again. The
+  change is logged as `event=profile.email_changed user_id=<id>` (never the address);
+- an applied change also [revokes every API key](#revoked-by-credential-events).
+
+An administrator's email change through `PATCH /users/update/{user_id}/` also clears
+`email_verified` and revokes, sessions and API keys alike, and its response reports
+`revocation_enqueued: true`. Re-sending the
+current address is not a change. The email and the password never change in one request: an
+update that would change the email **and** set a password answers
+`400 email_password_change_combined` and applies nothing, for every actor and every target role.
+An email or password update takes the user-row lock and re-reads the row first, so the comparison
+and the `auth_generation` bump see concurrent changes.
+
+### Password change
+
+Every write of an existing account's password goes through one service (`services/password.py`):
+
+- only a PASSWORD account has a password. `PATCH /profile/me/password/` and a `password` sent to
+  `PATCH /users/update/{user_id}/` both answer `403` for a GOOGLE account; the stored provider
+  decides, never a `provider` field in the request;
+- `PATCH /profile/me/password/` checks `current_password` with constant work (`400` when it is
+  wrong, or when the new password equals it);
+- every `current_password` attempt — here and on the email change — is **pre-charged** to a
+  re-authentication throttle before the hash is computed: 5 attempts per account and 20 per client
+  IP per 15 minutes. Over either limit the route answers `429` and computes no hash. A verified
+  password resets the account's window; the IP window is never reset, so one user's wrong attempts
+  behind a shared NAT cannot lock everyone else out, and a success cannot reopen it. With Redis
+  down, the throttle follows `RATE_LIMIT_FAILURE_MODE` (`503` when it fails closed);
+- an applied change bumps `auth_generation` and revokes every session — the caller's included —
+  with the durable outbox effects, and [every API key](#revoked-by-credential-events), in the same
+  transaction as the new hash. The response stays
+  `200`. What the issuer still accepts until expiry depends on `TOKEN_MODE` (see
+  [Revocation and token modes](#revocation-and-token-modes)); the client signs in again with the
+  new password;
+- the change is logged as `event=password.changed user_id=<id> actor=self|admin` (never the
+  password or the hash). An administrator's set also writes the privileged-action `edit` audit row,
+  and its response reports `revocation_enqueued: true`.
+
+### Account deletion and Google identities
+
+Self-service (`DELETE /profile/delete/me/`) and admin (`DELETE /users/delete/{user_id}/`) deletion
+run the same transaction: privileged-action audit row, [deletion tombstone](#deletion-tombstones),
+session revocation, and the durable outbox effects, then the `user.deleted` event. Every token
+minted for the deleted subject is revoked for `jti-status` and the consumers that follow it; the
+issuer's sensitive routes refuse it in every mode, and its other routes honour an issued access
+token until expiry outside `stateful` (see
+[Revocation and token modes](#revocation-and-token-modes)).
+
+Only an **administrator** deleting **another** GOOGLE account also bans its Google identity: it
+records a row in `<prefix>_identity_block` keyed by the SHA-256 of `google:<sub>` (the `sub` itself
+is never stored) and naming the deleted account's id. That Google account's next sign-in is refused
+(`refused_blocked`) and provisions nothing. A user who deletes their own account is not blocked and
+can come back as a new account.
+
+#### Runbook: lift a Google identity block
+
+Find the deleted account's id in the privileged-action audit (`action=delete`, `row_pk`), then:
+
+```bash
+docker compose exec auth python -m auth_user_service.scripts.google_identity_unblock \
+  --user-id <deleted-account-uuid> --actor <who> --reason <why>
+```
+
+It logs the actor, the reason, the id and the number of blocks lifted, and is idempotent (a
+second run lifts `0`). The next Google sign-in of that identity provisions a new account.
+
 ---
 
 ## API Key Authentication
@@ -868,7 +1196,30 @@ API keys are created by authenticated users and validated by consumer services v
 - Created with `POST /profile/api-keys/` — plaintext key returned **once only**, never stored.
 - Stored as a SHA-256 hash in the database alongside metadata (name, expiry, revocation flag).
 - `last_used_at` is updated via a Redis write-behind queue flushed every 60 seconds.
-- Revoked with `DELETE /profile/api-keys/{key_id}`.
+- Revoked with `DELETE /profile/api-keys/{key_id}`, and by the events below. A revoked key is
+  never re-armed.
+
+### Revoked by credential events
+
+A key created from a stolen session must not survive what evicts the thief. Each of these revokes
+**every** API key of the account, issuer-local and audience-bound alike, in the same transaction:
+
+| Event | API keys |
+| --- | --- |
+| Password change (`PATCH /profile/me/password/`) or administrator password set | revoked |
+| Applied email change, self-service or administrator | revoked |
+| `google_link_remediation --scope reported` | revoked |
+| `google_link_remediation --scope all-sessions --include-api-keys` | revoked, fleet-wide |
+| Deactivation | revoked |
+| Account deletion | deleted with the account |
+| Role change, reactivation, name or avatar edit, `--scope all-sessions` without the option | kept |
+
+**Integrations must create new keys after their owner changes the password or the email.** A role
+change keeps keys because a key stores no role: it is authorized at its owner's current role.
+
+Key creation takes the owner's row lock, re-decides the caller's token under it, and holds it until
+the key is committed. So a creation that raced one of these events is either refused (`401`) with
+no key written, or committed first and then revoked by the event.
 
 ### Limited superadmin surface (§3.11–§3.12)
 
@@ -877,7 +1228,7 @@ Superadmin authority over API keys is deliberately narrowed to **list + revoke**
 - `GET /api-keys/by-user/{user_id}/` lists any user's keys as **metadata only** — id, label, derived status (`active`/`revoked`/`expired`), `created_at`/`last_used_at`, owner id, and the immutable access mode. It never returns the raw key (never stored) or the stored `key_hash`; the response model structurally cannot carry either (secret non-exposure invariant). Being a read, it writes no audit row.
 - `POST /api-keys/revoke/{key_id}/` revokes any user's key through the **same authoritative revocation path** as the owner's own revoke (delete-equivalent — the key is rejected on its next use). Because it mutates non-owned data, it writes exactly one `delete` privileged-action audit row atomically with the revocation.
 
-Deactivation-driven key revocation (a user going inactive revokes their keys in the same transaction) is unchanged. Every other `/profile/api-keys/*` route stays scoped to the caller's own keys (`APIKEY-OWNER-01`).
+Revocation on deactivation and on [credential events](#revoked-by-credential-events) happens in the same transaction as the change. Every other `/profile/api-keys/*` route stays scoped to the caller's own keys (`APIKEY-OWNER-01`).
 
 ### Privileged-action audit trail and retention purge (Phase 7, 3.5.1)
 
@@ -898,7 +1249,7 @@ Effective downstream authority is the intersection *owner's current role ∩ key
 
 Revocation is delete-**equivalent** for authorization but not a delete: a revoked key's row persists (`revoked = true`), and an expired key's row persists unchanged. Nothing removes an `ApiKey` row except `ON DELETE CASCADE` from a deleted owner, so dead rows — and their `api_key_audiences` and per-key `RateLimit` children — accumulate indefinitely without an explicit purge.
 
-`POST /security/api-keys/purge` (excluded from the OpenAPI schema, JWT-only, rate limited, superadmin-only) is that purge, mirroring the audit-log purge above: a key is **dead** when it is revoked (dated by `updated_at`, which stops advancing once revoked) or carries a non-null `expires_at` in the past (`expires_at IS NULL` never qualifies). Rows dead longer than a chosen window — `1w`/`1m`/`3m`/`6m`/`1y` — are bulk-deleted; a window shorter than `API_KEY_PURGE_MIN_RETENTION_SECONDS` (default >= 90 days, a **dedicated** floor independent of the audit table's) is rejected with `400`. Deletes run in `API_KEY_PURGE_BATCH_SIZE`-row `FOR UPDATE SKIP LOCKED` batches; deleting the parent row cascades `api_key_audiences` and `RateLimit` in the same operation — there is deliberately no audience-only delete path. The purge writes its own `delete` maintenance audit row (actor, window, rows removed), timestamped after the horizon so it survives the purge that wrote it. Its request/signature shape carries no key-id/owner-id parameter, so a targeted single-key purge is not expressible.
+`POST /security/api-keys/purge` (excluded from the OpenAPI schema, JWT-only, rate limited, superadmin-only) is that purge, mirroring the audit-log purge above: a key is **dead** when it is revoked (dated by `updated_at`, which stops advancing once revoked) or carries a non-null `expires_at` in the past (`expires_at IS NULL` never qualifies). Rows dead longer than a chosen window — `1w`/`1m`/`3m`/`6m`/`1y` — are bulk-deleted; a window shorter than `API_KEY_PURGE_MIN_RETENTION_SECONDS` (default >= 90 days, a **dedicated** floor independent of the audit table's) is rejected with `400`. Deletes run in `API_KEY_PURGE_BATCH_SIZE`-row `FOR UPDATE SKIP LOCKED` batches; deleting the parent row cascades `api_key_audiences` and `RateLimit` in the same operation — there is deliberately no audience-only delete path. The purge writes its own `delete` maintenance audit row (actor, window, rows removed), timestamped after the horizon so it survives the purge that wrote it. Its request/signature shape carries no key-id/owner-id parameter, so a targeted single-key purge is not expressible. Like the audit-log purge it is a sensitive route: a stale token is refused (`401`), every batch re-decides the caller under its row lock (a demoted or revoked superadmin deletes nothing more, `401`/`403`), and the maintenance row records the stored role, never the token's claim.
 
 The per-user creation cap (`API_KEY_MAX_PER_USER`) excludes both revoked **and** expired keys, so it bounds only *live* credentials — an expired row no longer forces a manual revoke before a replacement can be issued. The purge, not the cap, is what bounds total rows.
 
@@ -1371,6 +1722,11 @@ alembic -c auth_user_service/alembic.ini revision --autogenerate -m "description
 alembic -c auth_user_service/alembic.ini upgrade head
 ```
 
+The `postgres_m8`, `rs256_m8`, `quickstart_m8`, and `metrics_m8` chains carry every revision the
+service needs, including the additive `auth_identity_block` table (account-security patch). A
+stack that generates its own migrations must add one revision for that table before the new
+image serves traffic; the revision is safe to apply while the previous image still runs.
+
 **MySQL prerequisite — trigger creation under binary logging.** The
 privileged-action audit table's write-once guard is a trigger. MySQL 8 enables
 binary logging by default, and a user without `SUPER` cannot then create a
@@ -1467,7 +1823,8 @@ a stale role.
 issuer ignores it. Once Enforce has applied, rollback below 2.0 is unsupported:
 incident response is a forward fix on the 2.0 line, or a full restore of the
 step-1 backup, which restores the pre-cutover session state as one consistent
-unit. Revocation is never rolled back for availability.
+unit. Revocation is never rolled back for availability: after any restore, follow
+[Runbook: after a database restore](#runbook-after-a-database-restore) before reopening.
 
 ### Linting & formatting
 

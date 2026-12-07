@@ -6,6 +6,7 @@ This module loads environment settings securely and applies best practices.
 import logging
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -24,6 +25,11 @@ from auth_sdk_m8.observability.settings import ObservabilitySettingsMixin
 from auth_sdk_m8.schemas.auth import ASYMMETRIC_ALGORITHMS
 from auth_sdk_m8.security.consumer_auth import MAX_DIGESTS_PER_CLIENT
 from auth_user_service.core.key_ids import derive_kid, public_key_kind
+from auth_user_service.core.trusted_proxies import (
+    DEFAULT_TRUSTED_PROXY_IPS,
+    IPNetwork,
+    parse_trusted_proxy_networks,
+)
 # pylint: disable=invalid-name, import-outside-toplevel
 
 _logger = logging.getLogger(__name__)
@@ -82,6 +88,26 @@ class ConsumerCredentialConfig(BaseModel):
         if isinstance(self.secret, SecretStr):
             return (self.secret.get_secret_value(),)
         return tuple(item.get_secret_value() for item in self.secret)
+
+
+def _check_google_redirect_uri_shape(uri: str, environment: str) -> None:
+    """Refuse a Google callback URI Google Console would not register (S1, S1A).
+
+    It must be an absolute ``http(s)`` URL with a host and no fragment, and
+    ``https`` outside ``ENVIRONMENT=local``: Google sends the authorization
+    code to it.
+    """
+    parsed = urlsplit(uri)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            "GOOGLE_OAUTH_REDIRECT_URI must be an absolute http(s) URL including a host"
+        )
+    if parsed.fragment:
+        raise ValueError("GOOGLE_OAUTH_REDIRECT_URI must not contain a fragment")
+    if parsed.scheme != "https" and environment != "local":
+        raise ValueError(
+            "GOOGLE_OAUTH_REDIRECT_URI must use https unless ENVIRONMENT=local"
+        )
 
 
 class Settings(ObservabilitySettingsMixin, CommonSettings):
@@ -149,6 +175,30 @@ class Settings(ObservabilitySettingsMixin, CommonSettings):
         if v < 0:
             raise ValueError("TRUSTED_PROXY_COUNT must be >= 0")
         return v
+
+    # Addresses (CIDRs or single IPs, comma-separated) of the reverse proxies
+    # whose forwarded headers are trusted (S1B, N54/N120). The **raw TCP peer**
+    # decides: X-Forwarded-For / X-Forwarded-Proto are read only when the
+    # connecting peer is inside one of these networks; any other peer is the
+    # client itself. The default is the start script's former uvicorn
+    # ``--forwarded-allow-ips`` default, and an empty value keeps meaning that
+    # default. ``*`` is refused: it would let any peer choose its own address.
+    # TRUSTED_PROXY_COUNT and TRUSTED_PROXY_IPS must describe the same chain.
+    TRUSTED_PROXY_IPS: str = DEFAULT_TRUSTED_PROXY_IPS
+
+    @field_validator("TRUSTED_PROXY_IPS", mode="before")
+    @classmethod
+    def _validate_trusted_proxy_ips(cls, v: object) -> str:
+        if v is None:
+            return DEFAULT_TRUSTED_PROXY_IPS
+        if not isinstance(v, str):
+            raise ValueError("TRUSTED_PROXY_IPS must be a comma-separated string")
+        return ",".join(str(n) for n in parse_trusted_proxy_networks(v))
+
+    @property
+    def trusted_proxy_networks(self) -> tuple[IPNetwork, ...]:
+        """The parsed :attr:`TRUSTED_PROXY_IPS` networks."""
+        return parse_trusted_proxy_networks(self.TRUSTED_PROXY_IPS)
 
     # Coarse per-source-IP login cap, shared across all accounts. Catches a
     # credential-spray that rotates the username every attempt (which evades
@@ -300,6 +350,39 @@ class Settings(ObservabilitySettingsMixin, CommonSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def _require_google_redirect_uri(self) -> "Settings":
+        """Fail startup when Google credentials are set without a fixed callback URI.
+
+        The Google callback URI used to fall back to ``request.url_for``, which
+        builds it from the client-controlled ``Host`` header. It now comes from
+        configuration only (S1), so any Google credential makes
+        ``GOOGLE_OAUTH_REDIRECT_URI`` mandatory, and it must be an absolute
+        ``http(s)`` URL with a host and no fragment (the form Google Console
+        registers). Outside ``ENVIRONMENT=local`` it must be ``https`` (S1A,
+        N23): Google sends the authorization code to it. The two credentials are
+        only meaningful together, so one without the other is refused too. The
+        message names the setting, never a credential value.
+        """
+        if self.GOOGLE_CLIENT_ID is None and self.GOOGLE_CLIENT_SECRET is None:
+            return self
+        if self.GOOGLE_CLIENT_ID is None or self.GOOGLE_CLIENT_SECRET is None:
+            raise ValueError(
+                "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set together: "
+                "set both to enable Google sign-in, or neither to disable it."
+            )
+        uri = self.GOOGLE_OAUTH_REDIRECT_URI
+        if not uri:
+            raise ValueError(
+                "GOOGLE_OAUTH_REDIRECT_URI is required when GOOGLE_CLIENT_ID or "
+                "GOOGLE_CLIENT_SECRET is set: the Google callback URI is never "
+                "derived from the request host. Set it to the exact callback "
+                "registered in Google Console, e.g. "
+                "https://auth.example.com/api/v1/google-auth/oauth-callback/"
+            )
+        _check_google_redirect_uri_shape(uri, self.ENVIRONMENT)
+        return self
+
     # API key rate limiting defaults (0 = disabled for that period)
     # API_KEY_STRICT_RATE_LIMIT is an explicit opt-in, but production/strict
     # deployments inherit strict behaviour regardless — see
@@ -363,7 +446,8 @@ class Settings(ObservabilitySettingsMixin, CommonSettings):
     GOOGLE_CLIENT_ID: Optional[SecretStr] = None
     GOOGLE_CLIENT_SECRET: Optional[SecretStr] = None
     # Fixed backend callback URI — must match Google Console exactly.
-    # Never auto-generated from request host to prevent host-spoofing.
+    # Never auto-generated from request host to prevent host-spoofing; required
+    # whenever a Google credential is set (``_require_google_redirect_uri``).
     GOOGLE_OAUTH_REDIRECT_URI: str = ""
     PRIVATE_API_SECRET: SecretStr
     # ── Per-consumer private-API credentials (Phase 9.1, issuer side) ─────────

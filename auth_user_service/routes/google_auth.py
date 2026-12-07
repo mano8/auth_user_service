@@ -3,18 +3,30 @@
 import json
 import logging
 import uuid as _uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import NoReturn, Optional
+
+from anyio import to_thread
 from httpx import HTTPError as HTTPXError
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import RedirectResponse
 from pydantic import SecretStr
+from sqlmodel import Session
 
 from auth_user_service.services.auth import AuthController
-from auth_user_service.db_models.users import User, UserCreate
+from auth_user_service.core.session_claims import new_session_family
+from auth_user_service.db_models.users import User
 from auth_user_service.core.deps import SessionDep
+from auth_user_service.services.actor_lock import LockedOwner, lock_session_owner
 from auth_user_service.services.client_sessions import SessionController
-from auth_user_service.services.users import UserController
+from auth_user_service.services.google_identity import (
+    GoogleIdentityController,
+    GoogleLoginRefusal,
+    GoogleLoginRefused,
+)
 from auth_user_service.services.oauth import OAuthController
+from auth_user_service.schemas.google import OAuthGoogleToken
 from auth_user_service.core.client import (
     AuthCodeStore,
     OAuthSessionStore,
@@ -25,14 +37,30 @@ from auth_user_service.core.config import settings
 from auth_sdk_m8.observability.metrics import get as _get_metrics
 
 from auth_sdk_m8.schemas.auth import ExternalTokensData
-from auth_sdk_m8.schemas.base import AuthProviderType
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/google-auth", tags=["google-auth"])
 
-_SECURE_COOKIE = settings.ENVIRONMENT != "local"
 _REFRESH_TTL_SECONDS = settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60
+
+# One detail for every identity/account-state refusal (S1): the response never
+# says which rule fired, so it cannot be used to learn whether an email holds a
+# password account, a different Google identity, or a disabled account. The
+# reason is recorded server-side only (log + bounded metric label).
+_REFUSAL_DETAIL = "Google sign-in could not be completed for this account."
+
+
+# The one code a failed Google sign-in hands back to the client (N21). It names
+# no reason, for the same reason the refusal detail does not.
+_AUTH_ERROR_CODE = "google_signin_failed"
+
+
+def _failure_redirect(redirect_target: str) -> RedirectResponse:
+    """Send the browser back to its trusted target with the generic error code."""
+    return RedirectResponse(
+        url=f"{redirect_target}#auth_error={_AUTH_ERROR_CODE}", status_code=303
+    )
 
 
 def _get_oauth_session(redis: object, state: str) -> dict:
@@ -46,50 +74,62 @@ def _get_oauth_session(redis: object, state: str) -> dict:
     return json.loads(raw_session)
 
 
-def _get_or_create_user(session: SessionDep, oauth_token: object) -> User:
-    """Return the existing user or create one from the OAuth token data."""
-    user = UserController.get_user_by_email(
-        session=session,
-        email=oauth_token.email,  # type: ignore[attr-defined]
+def _refuse(refusal: GoogleLoginRefused) -> NoReturn:
+    """Audit and count *refusal*, then answer with the one generic ``400``.
+
+    The reason is logged with the matched account id only — never the asserted
+    email, the Google ``sub``, or a token — and counted under a bounded metric
+    label.
+    """
+    logger.warning(
+        "event=google_login.refused reason=%s user_id=%s",
+        refusal.reason.value,
+        refusal.user_id if refusal.user_id is not None else "-",
     )
-    if user is None:
-        user_in = UserCreate(
-            provider=AuthProviderType.GOOGLE,
-            oauth_user_id=oauth_token.user_id,  # type: ignore[attr-defined]
-            email=oauth_token.email,  # type: ignore[attr-defined]
-            email_verified=oauth_token.email_verified,  # type: ignore[attr-defined]
-            full_name=oauth_token.name.strip(),  # type: ignore[attr-defined]
-        )
-        user = UserController.create_user(session=session, user_create=user_in)
-    return user
+    _inc_oauth_metric(f"refused_{refusal.reason.value}")
+    raise HTTPException(status_code=400, detail=_REFUSAL_DETAIL) from None
 
 
-def _build_redirect_response(
-    redirect_target: str,
-    auth_code: str,
-    access_token: str,
-    refresh_token: str,
-    access_delta: timedelta,
-) -> RedirectResponse:
-    """Build the redirect response with auth cookies."""
-    response = RedirectResponse(url=f"{redirect_target}#auth_code={auth_code}")
-    response.set_cookie(
-        key="access_token",
-        value=access_token,
-        httponly=True,
-        secure=_SECURE_COOKIE,
-        samesite="lax",
-        max_age=int(access_delta.total_seconds()),
-    )
-    response.set_cookie(
-        key="refresh_token",
-        value=refresh_token,
-        httponly=True,
-        secure=_SECURE_COOKIE,
-        samesite="lax",
-        max_age=settings.REFRESH_TOKEN_COOKIE_EXPIRE_SECONDS,
-    )
-    return response
+def _resolve_google_user(session: Session, oauth_token: OAuthGoogleToken) -> User:
+    """Return the account this Google identity may enter, or refuse generically.
+
+    Binding rules live in :class:`GoogleIdentityController` (S1); every refusal
+    is answered with the same ``400``.
+    """
+    try:
+        return GoogleIdentityController.resolve(session, oauth_token)
+    except GoogleLoginRefused as refusal:
+        _refuse(refusal)
+
+
+def _lock_google_owner(
+    session: Session, user_id: _uuid.UUID, subject: str
+) -> LockedOwner:
+    """Lock the resolved account's row and re-check its binding there (S1F).
+
+    The resolution read without a lock, so the account may have been deleted,
+    rebound, deactivated, or blocked since. The read-only transaction is
+    restarted first, so on MySQL/MariaDB the lock sees what committed meanwhile.
+    """
+    owner = lock_session_owner(session, user_id, from_new_snapshot=True)
+    try:
+        if owner is None:
+            raise GoogleLoginRefused(GoogleLoginRefusal.ACCOUNT_CHANGED, user_id)
+        GoogleIdentityController.confirm_locked(session, owner.user, subject)
+    except GoogleLoginRefused as refusal:
+        session.rollback()
+        _refuse(refusal)
+    return owner
+
+
+def _success_redirect(redirect_target: str, auth_code: str) -> RedirectResponse:
+    """Send the browser back with the one-time code — and **no** cookie (S1F).
+
+    The tokens reach the browser only through ``/google-api/exchange/``, which
+    sets the cookies on its own response, inside the client's ordered lane
+    (``N97``). A cookie set on this top-level redirect would land outside it.
+    """
+    return RedirectResponse(url=f"{redirect_target}#auth_code={auth_code}")
 
 
 def _inc_oauth_metric(result: str) -> None:
@@ -99,31 +139,91 @@ def _inc_oauth_metric(result: str) -> None:
         _m.oauth_attempts_total.labels(provider="google", result=result).inc()
 
 
+@dataclass(frozen=True)
+class GoogleLogin:
+    """What the locked section hands back to the event loop."""
+
+    access_token: str
+    refresh_token: str
+    jti: str
+    full_name: Optional[str]
+    email: Optional[str]
+    avatar: Optional[str]
+
+
 def _build_auth_code_payload(
-    user: object,
-    access_token: str,
+    login: GoogleLogin,
     access_delta: timedelta,
     code_challenge: str,
 ) -> tuple[str, str]:
-    """Return (auth_code UUID, JSON payload) for the one-time auth code bridge."""
+    """Return (auth_code UUID, JSON payload) for the one-time auth code bridge.
+
+    The payload carries the refresh token as well (S1F): the exchange pops it,
+    sets both cookies, and strips it from the response body, as it strips the
+    ``code_challenge``.
+    """
     expires_at_ms = int((datetime.now(timezone.utc) + access_delta).timestamp() * 1000)
     auth_code = str(_uuid.uuid4())
     auth_payload = json.dumps(
         {
             "version": 1,
             "auth_provider": "google",
-            "access_token": access_token,
+            "access_token": login.access_token,
+            "refresh_token": login.refresh_token,
             "expires_at": expires_at_ms,
             "user": {
                 # Bounded to prevent oversized Redis payloads / UI rendering issues.
-                "name": (user.full_name or "")[:128],  # type: ignore[attr-defined]
-                "email": (user.email or "")[:254],  # type: ignore[attr-defined]
-                "avatar": (user.avatar or "")[:512],  # type: ignore[attr-defined]
+                "name": (login.full_name or "")[:128],
+                "email": (login.email or "")[:254],
+                "avatar": (login.avatar or "")[:512],
             },
             "code_challenge": code_challenge,
         }
     )
     return auth_code, auth_payload
+
+
+def _open_google_session(
+    session: Session, oauth_token: OAuthGoogleToken
+) -> GoogleLogin:
+    """Resolve the account, lock it, mint, and write its session; commit.
+
+    Synchronous on purpose: the route runs it in a worker thread
+    (:func:`anyio.to_thread.run_sync`), so a row-lock wait never blocks the
+    event loop. Identity and account state are settled, and then re-checked
+    under the owner's row lock, before anything is minted (S1, S1F). The lock
+    orders this login with refresh, logout, and every revocation (``N98``).
+    """
+    user = _resolve_google_user(session, oauth_token)
+    owner = _lock_google_owner(session, user.id, oauth_token.user_id)
+    locked = owner.user
+    # Each login starts a new session family (S1D); stateless keeps none.
+    family = None if settings.is_stateless else new_session_family()
+    access_token, refresh_token, jti = AuthController.create_auth_tokens(
+        user=locked, session_family=family
+    )
+    login = GoogleLogin(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        jti=jti,
+        full_name=locked.full_name,
+        email=locked.email,
+        avatar=locked.avatar,
+    )
+    SessionController.purge_expired_sessions(session, owner)
+    AuthController.create_auth_session(
+        session=session,
+        owner=owner,
+        jti=jti,
+        refresh_token=refresh_token,
+        session_family=family,
+        external_token=ExternalTokensData(
+            expires=oauth_token.expires_in,  # type: ignore[arg-type]
+            access=SecretStr(oauth_token.access_token),  # type: ignore[arg-type]
+            refresh=SecretStr(oauth_token.refresh_token),  # type: ignore[arg-type]
+        ),
+    )
+    return login
 
 
 async def _perform_oauth_exchange(
@@ -142,37 +242,21 @@ async def _perform_oauth_exchange(
         code_verifier=code_verifier,
         redirect_uri=callback_uri,
     )
-    user = _get_or_create_user(session, oauth_token)
-    access_token, refresh_token, jti = AuthController.create_auth_tokens(user=user)
-    access_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    AuthController.create_auth_session(
-        session=session,
-        user=user,
-        jti=jti,
-        refresh_token=refresh_token,
-        external_token=ExternalTokensData(
-            expires=oauth_token.expires_in,  # type: ignore[attr-defined]
-            access=SecretStr(oauth_token.access_token),  # type: ignore[attr-defined]
-            refresh=SecretStr(oauth_token.refresh_token),  # type: ignore[attr-defined]
-        ),
-    )
+    login = await to_thread.run_sync(_open_google_session, session, oauth_token)
     if not settings.is_stateless:
-        RedisRefreshStore(redis).register(jti, _REFRESH_TTL_SECONDS)  # type: ignore[arg-type]
-    SessionController.purge_expired_sessions(session=session, current_user=user)
+        RedisRefreshStore(redis).register(login.jti, _REFRESH_TTL_SECONDS)  # type: ignore[arg-type]
+    access_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     auth_code, auth_payload = _build_auth_code_payload(
-        user, access_token, access_delta, code_challenge
+        login, access_delta, code_challenge
     )
     AuthCodeStore(redis).store(auth_code, auth_payload)  # type: ignore[arg-type]
     # Consume session only after auth_code is safely stored.
     OAuthSessionStore(redis).delete(state)  # type: ignore[arg-type]
-    return _build_redirect_response(
-        redirect_target, auth_code, access_token, refresh_token, access_delta
-    )
+    return _success_redirect(redirect_target, auth_code)
 
 
 @router.get("/oauth-callback/")
 async def google_auth_callback(
-    request: Request,
     session: SessionDep,
     code: str,
     state: str,
@@ -183,6 +267,13 @@ async def google_auth_callback(
     Uses get()+delete() NOT GETDEL — transient failures don't destroy the session.
     Delivers auth_code via URL fragment (#auth_code=) to avoid server/proxy logging.
     """
+    # Fixed config URI only — never derived from the request, whose Host is
+    # client-controlled (S1). Startup already refuses Google credentials without
+    # it; this keeps the route fail-closed on its own.
+    callback_uri = settings.GOOGLE_OAUTH_REDIRECT_URI
+    if not callback_uri:
+        raise HTTPException(status_code=503, detail="Google OAuth is not configured.")
+
     try:
         redis = get_redis_client()
         if redis is None:
@@ -200,13 +291,8 @@ async def google_auth_callback(
         logger.error("OAuth session lookup failed: %s", ex)
         raise HTTPException(400, "Invalid state parameter") from ex
 
-    # Use fixed config URI — never derived from request to prevent host-spoofing.
-    callback_uri = settings.GOOGLE_OAUTH_REDIRECT_URI or str(
-        request.url_for("google_auth_callback")
-    )
-
     try:
-        response = await _perform_oauth_exchange(
+        response = await _exchange_or_raise(
             session,
             redis,
             code,
@@ -216,10 +302,45 @@ async def google_auth_callback(
             code_challenge,
             state,
         )
-        _inc_oauth_metric("success")
-        return response
+    except HTTPException:
+        # This is a top-level navigation from Google: when the OAuth session
+        # names a target (it passed the redirect policy when it was stored),
+        # send the browser back to it with one generic code instead of leaving
+        # it on a JSON page of the API origin (S1A, N21). The failure itself was
+        # already logged and counted.
+        if not redirect_target:
+            raise
+        return _failure_redirect(redirect_target)
+    _inc_oauth_metric("success")
+    return response
+
+
+async def _exchange_or_raise(
+    session: SessionDep,
+    redis: object,
+    code: str,
+    code_verifier: str,
+    callback_uri: str,
+    redirect_target: str,
+    code_challenge: str,
+    state: str,
+) -> RedirectResponse:
+    """Run the exchange, turning every failure into a generic ``HTTPException``."""
+    try:
+        return await _perform_oauth_exchange(
+            session,
+            redis,
+            code,
+            code_verifier,
+            callback_uri,
+            redirect_target,
+            code_challenge,
+            state,
+        )
     except HTTPXError as ex:
-        logger.error("Google token exchange failed: %s", ex)  # nosec B106
+        # Only the exception type is logged; the step name is an argument so
+        # that the format string names no credential (static analysis).
+        logger.error("Google %s failed: %s", "token exchange", type(ex).__name__)
         _inc_oauth_metric("failed")
         raise HTTPException(
             status_code=400, detail="Token exchange with Google failed."

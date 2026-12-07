@@ -11,6 +11,16 @@ from auth_user_service.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Fixed client-facing details (S1A, N20): the exception text of a failed
+# exchange never reaches the client.
+_EXCHANGE_FAILED_DETAIL = "Token exchange with Google failed."
+_AUTHENTICATION_ERROR = "Authentication error."
+# Log event names, passed as arguments: static analysers read a format string
+# that names a credential as one that logs it, though only the exception type
+# and the upstream status are ever interpolated.
+_EXCHANGE_FAILED_EVENT = "google_token_exchange.failed"
+_EXCHANGE_ERROR_EVENT = "google_token_exchange.error"
+
 
 class OAuthController:
     """Manage add on auth."""
@@ -66,11 +76,25 @@ class OAuthController:
                 name=id_info.get("name"),
                 picture=id_info.get("picture"),
             )
+        except HTTPException:
+            raise
+        except httpx.HTTPStatusError as ex:
+            # Only the type and upstream status are logged; the exception text
+            # can carry the request, and nothing upstream reaches the client.
+            logger.warning(
+                "event=%s error=%s upstream_status=%d",
+                _EXCHANGE_FAILED_EVENT,
+                type(ex).__name__,
+                ex.response.status_code,
+            )
+            raise HTTPException(status_code=400, detail=_EXCHANGE_FAILED_DETAIL) from ex
         except httpx.HTTPError as ex:
-            raise HTTPException(
-                status_code=400, detail=f"Token exchange failed: {ex}"
-            ) from ex
+            logger.warning(
+                "event=%s error=%s upstream_status=-",
+                _EXCHANGE_FAILED_EVENT,
+                type(ex).__name__,
+            )
+            raise HTTPException(status_code=400, detail=_EXCHANGE_FAILED_DETAIL) from ex
         except Exception as ex:
-            raise HTTPException(
-                status_code=500, detail=f"Authentication error: {ex}"
-            ) from ex
+            logger.error("event=%s error=%s", _EXCHANGE_ERROR_EVENT, type(ex).__name__)
+            raise HTTPException(status_code=500, detail=_AUTHENTICATION_ERROR) from ex

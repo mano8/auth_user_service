@@ -16,6 +16,7 @@ from auth_user_service.core.deps import (
     SessionDep,
     get_current_active_superuser,
 )
+from auth_user_service.services.actor_lock import lock_user_rows
 from auth_user_service.services.client_sessions import SessionController
 from auth_user_service.services.audit import record_privileged_action
 from auth_user_service.db_models.privileged_action_audit import AuditAction
@@ -142,8 +143,13 @@ def refresh_google_session_tokens(
     Create new user.
     """
     try:
-        statement = select(ClientSession).where(
-            ClientSession.user_id == current_user.id
+        # A session writer: under the owner's row lock, like every other (S1F).
+        lock_user_rows(session, [current_user.id])
+        statement = (
+            select(ClientSession)
+            .where(ClientSession.user_id == current_user.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         client_session = session.exec(statement).first()
         if client_session is None:
@@ -219,6 +225,8 @@ def delete_sessions_by_user(
     controller commits, so it lands atomically with the deletes (Phase 7).
     """
     try:
+        # A session writer: under the owner's row lock, like every other (S1F).
+        lock_user_rows(session, [user_id])
         record_privileged_action(
             session,
             actor_user_id=current_user.id,
@@ -259,7 +267,18 @@ def delete_session(
     commits, so it lands atomically with the revocation (Phase 7).
     """
     try:
-        client_session = session.get(ClientSession, session_id)
+        found = session.get(ClientSession, session_id)
+        if not found:
+            raise HTTPException(status_code=404, detail="Session not found")
+        # A session writer: lock the owner's row (S1F), then re-read the row
+        # under it — a login or refresh may have rewritten or removed it.
+        lock_user_rows(session, [found.user_id])
+        client_session = session.exec(
+            select(ClientSession)
+            .where(ClientSession.id == session_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).first()
         if not client_session:
             raise HTTPException(status_code=404, detail="Session not found")
         record_privileged_action(

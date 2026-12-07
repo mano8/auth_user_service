@@ -12,7 +12,7 @@ import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Iterable, Optional, Union
+from typing import TYPE_CHECKING, Callable, Iterable, Optional, Union
 
 import sqlalchemy as sa
 from redis import Redis
@@ -305,18 +305,29 @@ class ApiKeyService:
         """Mark every non-revoked API key owned by *user_id* as revoked (3.11).
 
         Transaction-neutral: it flips ``revoked`` on the owner's keys in memory
-        and does **not** commit, so the route-owned deactivation transaction
-        revokes the keys atomically with the ``is_active=false`` write and the
-        generation bump. Reactivation never clears ``revoked`` — an
-        incident-response deactivation must not silently re-arm possibly
-        compromised credentials — so this is only ever called on deactivation.
-        Returns the number of keys revoked.
+        and does **not** commit, so the caller's transaction revokes the keys
+        atomically with the generation bump. It runs on deactivation (3.11) and
+        on every credential event (S1E), through
+        :func:`~auth_user_service.services.revocation.revoke_and_enqueue_authorization_change`.
+        Nothing ever clears ``revoked`` again — an incident response must not
+        silently re-arm possibly compromised credentials. Returns the number of
+        keys revoked.
+
+        The keys are read with a locking read (S1D). The caller already holds
+        the owner's row lock, which key creation also takes before it inserts
+        (``lock_fresh_actor``), so a key committed while this transaction
+        waited for that lock is visible here. A plain read would answer from
+        the MySQL/MariaDB ``REPEATABLE READ`` snapshot taken when the request
+        first read the owner, miss that key, and leave it live on an account
+        that was just deactivated or had its credential changed.
         """
         keys = session.exec(
-            select(ApiKey).where(
+            select(ApiKey)
+            .where(
                 ApiKey.user_id == user_id,
                 ApiKey.revoked == False,  # noqa: E712
             )
+            .with_for_update()
         ).all()
         for key in keys:
             key.revoked = True
@@ -453,7 +464,11 @@ def _dead_key_predicate(horizon: datetime) -> sa.ColumnElement[bool]:
 
 
 def _sweep_dead_keys(
-    session: Session, *, dead_predicate: sa.ColumnElement[bool], batch: int
+    session: Session,
+    *,
+    dead_predicate: sa.ColumnElement[bool],
+    batch: int,
+    authorize: Optional[Callable[[Session], RoleType]] = None,
 ) -> int:
     """Batch-delete every key matching *dead_predicate*; return the number removed.
 
@@ -465,10 +480,15 @@ def _sweep_dead_keys(
     a commit means the deletes are being silently suppressed — that is a stall
     (:class:`ApiKeyPurgeStalledError`), not an empty result, and detecting it is
     what stops this loop from spinning forever.
+
+    *authorize*, when given, runs at the start of every batch transaction, so
+    each batch commits under the actor lock it took (S1D, ``N89``).
     """
     removed = 0
     previous_ids: Optional[frozenset] = None
     while True:
+        if authorize is not None:
+            authorize(session)
         rows = session.exec(
             select(ApiKey)
             .where(dead_predicate)
@@ -503,6 +523,7 @@ def purge_dead_api_keys(
     actor_role: RoleType,
     batch_size: Optional[int] = None,
     now: Optional[datetime] = None,
+    authorize: Optional[Callable[[Session], RoleType]] = None,
 ) -> ApiKeyPurgeResult:
     """Bulk-delete dead ``ApiKey`` rows older than *window* (``APIKEY-LIFECYCLE-01``).
 
@@ -543,6 +564,11 @@ def purge_dead_api_keys(
             ``settings.API_KEY_PURGE_BATCH_SIZE``.
         now: Override for the current time (tests only); defaults to the
             actual current UTC time.
+        authorize: Re-decides the actor inside each transaction the purge
+            commits and returns its **locked** role (S1D, ``N89``), as the
+            audit-log purge does: a superadmin whose token went stale, or
+            whose stored role is no longer superadmin, deletes nothing more.
+            Its exception propagates and the caller rolls back.
 
     Returns:
         :class:`ApiKeyPurgeResult` with the window and the total rows removed.
@@ -562,8 +588,11 @@ def purge_dead_api_keys(
         session,
         dead_predicate=_dead_key_predicate(horizon),
         batch=batch,
+        authorize=authorize,
     )
 
+    if authorize is not None:
+        actor_role = authorize(session)
     record_privileged_action(
         session,
         actor_user_id=actor_user_id,

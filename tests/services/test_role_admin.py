@@ -31,10 +31,15 @@ from auth_user_service.db_models.security_policy import (
 from auth_user_service.db_models.sessions import ClientSession
 from auth_user_service.db_models.tombstones import AuthTombstone
 from auth_user_service.db_models.users import User, UserUpdate
+from auth_user_service.services.actor_lock import ActorNotAuthorized
+from auth_user_service.services.freshness import TokenEvidence
+from tests.utils.fresh import clear_other_superadmins, login_session
 from auth_user_service.services.role_admin import (
     LastSuperuserError,
     SelfPromotionError,
+    _UpdateIntent,
     _is_promotion,
+    _reject_self_promotion,
     acquire_superuser_set_lock,
     change_user_authorization,
     count_active_canonical_superusers,
@@ -61,6 +66,11 @@ def _make_superuser(db_session, *, is_active: bool = True) -> User:
     db_session.commit()
     db_session.refresh(user)
     return user
+
+
+def _actor(db_session) -> TokenEvidence:
+    """A logged-in superadmin acting on another account (S1D)."""
+    return login_session(db_session, _make_superuser(db_session))
 
 
 def _add_api_key(db_session, user_id, *, revoked: bool = False) -> ApiKey:
@@ -143,14 +153,11 @@ class TestAcquireSuperuserSetLock:
 
 
 class TestChangeUserAuthorizationProfileOnly:
-    def test_pure_profile_update_takes_no_lock_and_no_bump(
-        self, db_session, sample_user
-    ):
+    def test_pure_profile_update_bumps_nothing(self, db_session, sample_user):
         start_gen = sample_user.auth_generation
         result = change_user_authorization(
             session=db_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
+            actor=_actor(db_session),
             db_user=sample_user,
             user_in=UserUpdate(full_name="Renamed"),
         )
@@ -169,8 +176,7 @@ class TestChangeUserAuthorizationRole:
 
         result = change_user_authorization(
             session=db_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
+            actor=_actor(db_session),
             db_user=sample_user,
             user_in=UserUpdate(role=RoleType.ADMIN),
         )
@@ -190,8 +196,7 @@ class TestChangeUserAuthorizationRole:
 
         result = change_user_authorization(
             session=db_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
+            actor=_actor(db_session),
             db_user=sample_user,
             user_in=UserUpdate(role=RoleType.USER),  # already USER
         )
@@ -202,17 +207,11 @@ class TestChangeUserAuthorizationRole:
 
     def test_demoting_last_superuser_raises(self, db_session, superuser):
         # Ensure no other active canonical superuser survives this transaction.
-        db_session.exec(
-            delete(User).where(
-                User.id != superuser.id, User.role == RoleType.SUPERADMIN
-            )
-        )
-        db_session.flush()
+        clear_other_superadmins(db_session, superuser.id)
         with pytest.raises(LastSuperuserError):
             change_user_authorization(
                 session=db_session,
-                actor_id=uuid.uuid4(),
-                actor_role=RoleType.SUPERADMIN,
+                actor=login_session(db_session, superuser),
                 db_user=superuser,
                 user_in=UserUpdate(role=RoleType.USER),
             )
@@ -225,16 +224,10 @@ class TestChangeUserAuthorizationRole:
         # allowed: the post-mutation state is an active canonical superuser, so
         # the set never empties. Rejecting this would 409 the only admin out of
         # their own account.
-        db_session.exec(
-            delete(User).where(
-                User.id != superuser.id, User.role == RoleType.SUPERADMIN
-            )
-        )
-        db_session.flush()
+        clear_other_superadmins(db_session, superuser.id)
         result = change_user_authorization(
             session=db_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
+            actor=login_session(db_session, superuser),
             db_user=superuser,
             user_in=UserUpdate(role=RoleType.SUPERADMIN),  # already SUPERADMIN
         )
@@ -248,23 +241,47 @@ class TestChangeUserAuthorizationRole:
         _make_superuser(db_session)  # a second active canonical superuser
         result = change_user_authorization(
             session=db_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
+            actor=_actor(db_session),
             db_user=superuser,
             user_in=UserUpdate(role=RoleType.USER),
         )
         assert result.user.role == RoleType.USER
         assert result.user.is_superuser is False
 
-    def test_self_promotion_is_forbidden(self, db_session, sample_user):
+    def test_self_promotion_is_forbidden(self, sample_user):
+        """The role matrix never lets an actor raise their own role (3.10).
+
+        Through the service the locked actor must already be a superadmin, the
+        top role, so the rule is exercised directly on the classifier.
+        """
+        intent = _UpdateIntent(
+            role_requested=True,
+            active_requested=False,
+            previous_role=RoleType.USER,
+            previous_active=True,
+            intended_role=RoleType.ADMIN,
+            intended_active=True,
+        )
         with pytest.raises(SelfPromotionError):
+            _reject_self_promotion(
+                actor_id=sample_user.id, db_user=sample_user, intent=intent
+            )
+
+    def test_token_claims_never_authorize_a_non_superuser_row(
+        self, db_session, sample_user
+    ):
+        """A USER row acting with a superadmin token's claims is refused (N89)."""
+        role_before = sample_user.role
+        with pytest.raises(ActorNotAuthorized):
             change_user_authorization(
                 session=db_session,
-                actor_id=sample_user.id,
-                actor_role=RoleType.SUPERADMIN,
+                actor=login_session(db_session, sample_user),
                 db_user=sample_user,
                 user_in=UserUpdate(role=RoleType.ADMIN),
             )
+        db_session.rollback()
+        db_session.refresh(sample_user)
+        assert sample_user.role == role_before
 
     def test_self_demotion_allowed_subject_to_last_superuser(
         self, db_session, superuser
@@ -272,8 +289,7 @@ class TestChangeUserAuthorizationRole:
         _make_superuser(db_session)  # another superuser so self-demotion is allowed
         result = change_user_authorization(
             session=db_session,
-            actor_id=superuser.id,  # actor == target: self-demotion
-            actor_role=RoleType.SUPERADMIN,
+            actor=login_session(db_session, superuser),  # self-demotion
             db_user=superuser,
             user_in=UserUpdate(role=RoleType.READER),
         )
@@ -283,8 +299,7 @@ class TestChangeUserAuthorizationRole:
         _add_session(db_session, sample_user)
         result = change_user_authorization(
             session=db_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
+            actor=_actor(db_session),
             db_user=sample_user,
             user_in=UserUpdate(role=RoleType.WRITER),
         )
@@ -311,8 +326,7 @@ class TestChangeUserAuthorizationActivation:
 
         result = change_user_authorization(
             session=db_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
+            actor=_actor(db_session),
             db_user=sample_user,
             user_in=UserUpdate(is_active=False),
         )
@@ -340,8 +354,7 @@ class TestChangeUserAuthorizationActivation:
 
         result = change_user_authorization(
             session=db_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
+            actor=_actor(db_session),
             db_user=user,
             user_in=UserUpdate(is_active=True),
         )
@@ -354,17 +367,11 @@ class TestChangeUserAuthorizationActivation:
         assert revoked_key.revoked is True
 
     def test_deactivating_last_superuser_raises(self, db_session, superuser):
-        db_session.exec(
-            delete(User).where(
-                User.id != superuser.id, User.role == RoleType.SUPERADMIN
-            )
-        )
-        db_session.flush()
+        clear_other_superadmins(db_session, superuser.id)
         with pytest.raises(LastSuperuserError):
             change_user_authorization(
                 session=db_session,
-                actor_id=uuid.uuid4(),
-                actor_role=RoleType.SUPERADMIN,
+                actor=login_session(db_session, superuser),
                 db_user=superuser,
                 user_in=UserUpdate(is_active=False),
             )
@@ -378,9 +385,8 @@ class TestDeleteUserAccount:
 
         delete_user_account(
             session=db_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
-            db_user=sample_user,
+            actor=_actor(db_session),
+            target_id=sample_user.id,
         )
 
         assert db_session.get(User, uid) is None
@@ -389,18 +395,12 @@ class TestDeleteUserAccount:
         assert tombstone.terminal_generation == expected_terminal
 
     def test_deleting_last_superuser_raises(self, db_session, superuser):
-        db_session.exec(
-            delete(User).where(
-                User.id != superuser.id, User.role == RoleType.SUPERADMIN
-            )
-        )
-        db_session.flush()
+        clear_other_superadmins(db_session, superuser.id)
         with pytest.raises(LastSuperuserError):
             delete_user_account(
                 session=db_session,
-                actor_id=uuid.uuid4(),
-                actor_role=RoleType.SUPERADMIN,
-                db_user=superuser,
+                actor=login_session(db_session, superuser),
+                target_id=superuser.id,
             )
 
     def test_deleting_superuser_with_another_present_succeeds(
@@ -410,8 +410,7 @@ class TestDeleteUserAccount:
         uid = superuser.id
         delete_user_account(
             session=db_session,
-            actor_id=superuser.id,  # self-delete permitted subject to last-superuser
-            actor_role=RoleType.SUPERADMIN,
-            db_user=superuser,
+            actor=login_session(db_session, superuser),  # self-delete, admin route
+            target_id=superuser.id,
         )
         assert db_session.get(User, uid) is None

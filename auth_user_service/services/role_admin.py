@@ -10,14 +10,19 @@ so the invariant holds under real concurrency:
    portable lock that serializes superuser-set mutations on every supported
    engine (3.5.3; advisory locks are prohibited because MySQL/MariaDB lack
    ``pg_advisory_xact_lock``).
-2. Lock the target user row ``FOR UPDATE`` (fixed order: policy → user →
-   session/API-key rows → outbox; never reversed).
+2. Lock the actor's and the target's user rows ``FOR UPDATE`` in one
+   statement ordered by id, and re-decide the actor's freshness on them
+   (:func:`~auth_user_service.services.actor_lock.lock_fresh_actor`, S1D).
+   The one lock order: policy → user rows by id → session/API-key rows →
+   outbox; never reversed. Every authorization decision then reads the
+   **locked actor row**, never the token's claims (``N89``).
 3. Count the active canonical superusers under the lock.
 4. Enforce the last-superuser invariant (409 ``last_superuser_required``).
 5. Apply the mutation with the server-derived flag and the ``auth_generation``
    increment (3.5.1).
 6. Revoke the affected sessions in the same transaction; on **deactivation**
-   revoke the owner's API keys too (3.11).
+   (3.11) and on a **credential change** (an applied email change or a password
+   set, S1E) revoke the owner's API keys too. A role change keeps them.
 7. Enqueue the revocation side effects (Redis blacklist + user-wide v2 event) as
    durable outbox rows in the same transaction (3.5.2).
 8. Bump ``security_policy.revision`` and commit once.
@@ -29,6 +34,7 @@ the endpoint returns ``200`` with ``revocation_enqueued: true`` as soon as the
 transaction commits, never implying downstream propagation has completed.
 """
 
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -36,29 +42,54 @@ from typing import Optional
 from sqlmodel import Session, col, select
 
 from auth_sdk_m8.authorization import has_minimum_role, has_superuser_privileges
-from auth_sdk_m8.schemas.base import RoleType
+from auth_sdk_m8.schemas.base import AuthProviderType, RoleType
 
 from auth_user_service.db_models.outbox import (
-    EFFECT_BLACKLIST,
-    EFFECT_PUBLISH,
     RevocationOutbox,
 )
 from auth_user_service.db_models.privileged_action_audit import AuditAction
 from auth_user_service.services.audit import record_privileged_action
-from auth_user_service.db_models.security_policy import (
-    SUPERUSER_SET_POLICY_KEY,
-    SecurityPolicy,
+from auth_user_service.db_models.security_policy import SecurityPolicy
+from auth_user_service.db_models.users import User, UserCreate, UserUpdate
+from auth_user_service.services.actor_lock import (
+    acquire_superuser_set_lock,
+    lock_fresh_actor,
+    require_locked_superuser,
 )
-from auth_user_service.db_models.users import User, UserUpdate
-from auth_user_service.services import outbox_metrics
-from auth_user_service.services.api_keys import ApiKeyService
 from auth_user_service.services.client_sessions import (
-    RevocationTarget,
     SessionController,
 )
+from auth_user_service.services.freshness import TokenEvidence
 from auth_user_service.services.generation import GenerationController
+from auth_user_service.services.identity_blocks import IdentityBlockController
 from auth_user_service.services.outbox import OutboxController
+from auth_user_service.services.password import (
+    apply_new_password,
+    log_password_changed,
+)
+from auth_user_service.services.revocation import (
+    record_enqueued_metrics,
+    revoke_and_enqueue_authorization_change,
+)
 from auth_user_service.services.users import UserController, _derive_is_superuser
+
+__all__ = [
+    "AuthorizationChangeResult",
+    "CombinedCredentialChange",
+    "EmailAlreadyRegistered",
+    "LastSuperuserError",
+    "RoleAdminError",
+    "SelfPromotionError",
+    "SuperuserSelfDeletion",
+    "TargetUserNotFound",
+    "acquire_superuser_set_lock",
+    "change_user_authorization",
+    "count_active_canonical_superusers",
+    "create_user_as_superuser",
+    "delete_user_account",
+    "is_active_canonical_superuser",
+    "reject_combined_credential_change",
+]
 
 
 @dataclass(frozen=True)
@@ -93,6 +124,30 @@ class SelfPromotionError(RoleAdminError):
 
     Mapped by the route to ``403``.
     """
+
+
+class CombinedCredentialChange(RoleAdminError):
+    """One update would change the email **and** set a password (S1B, decision 9).
+
+    Email and password never change together: each is a separate,
+    separately revoking identity transition. Mapped by the route to
+    ``400 email_password_change_combined``; nothing is written.
+    """
+
+
+class TargetUserNotFound(RoleAdminError):
+    """The target account does not exist (any more) under the lock. ``404``."""
+
+
+class SuperuserSelfDeletion(RoleAdminError):
+    """A superuser tried to delete their own account through self-service.
+
+    Decided from the locked actor row (S1D). Mapped to ``403``.
+    """
+
+
+class EmailAlreadyRegistered(RoleAdminError):
+    """An admin creation names an email another account holds. ``400``."""
 
 
 def is_active_canonical_superuser(user: User) -> bool:
@@ -149,37 +204,6 @@ def count_active_canonical_superusers(
     return len(session.exec(stmt).all())
 
 
-def acquire_superuser_set_lock(session: Session) -> SecurityPolicy:
-    """Acquire the portable superuser-set mutation lock (3.5.3, step 1).
-
-    ``SELECT ... FOR UPDATE`` on the singleton ``security_policy`` row. In
-    production the Expand migration seeds that row; this defensively seeds it if
-    absent (first run / unit-test metadata schema) and re-locks it, so the lock
-    is always held on return. On SQLite ``FOR UPDATE`` is a no-op — the real
-    contention behavior is certified on the engine matrix
-    (``tests/integration/database/``, ``TEST-DB-01``).
-    """
-    policy = session.exec(
-        select(SecurityPolicy)
-        .where(col(SecurityPolicy.policy_key) == SUPERUSER_SET_POLICY_KEY)
-        .with_for_update()
-    ).first()
-    if policy is None:
-        policy = SecurityPolicy(
-            policy_key=SUPERUSER_SET_POLICY_KEY,
-            revision=0,
-            updated_at=datetime.now(timezone.utc),
-        )
-        session.add(policy)
-        session.flush()
-        policy = session.exec(
-            select(SecurityPolicy)
-            .where(col(SecurityPolicy.policy_key) == SUPERUSER_SET_POLICY_KEY)
-            .with_for_update()
-        ).first()
-    return policy  # type: ignore[return-value]
-
-
 def _bump_policy_revision(policy: SecurityPolicy) -> None:
     """Advance the monotonic set-mutation revision under the held lock."""
     policy.revision += 1
@@ -193,16 +217,18 @@ def _is_promotion(previous_role: RoleType, intended_role: RoleType) -> bool:
     )
 
 
-def _lock_user_row(session: Session, user: User) -> None:
-    """Lock the target user row ``FOR UPDATE`` (fixed order: policy → user)."""
-    session.exec(select(User).where(col(User.id) == user.id).with_for_update()).first()
+def reject_combined_credential_change(db_user: User, user_in: UserUpdate) -> None:
+    """Refuse an update that would change the email and set a password.
 
-
-def _record_enqueued_metrics(rows: list[RevocationOutbox]) -> None:
-    """Count the enqueued effects by type after the transaction commits."""
-    blacklist = sum(1 for row in rows if row.effect_type == EFFECT_BLACKLIST)
-    outbox_metrics.record_enqueued(EFFECT_BLACKLIST, blacklist)
-    outbox_metrics.record_enqueued(EFFECT_PUBLISH, len(rows) - blacklist)
+    *user_in*'s email is already normalized by its schema; the comparison is
+    the same one that decides an applied email change below, so an echoed
+    unchanged email with a password is accepted. The route runs it as a fast
+    fail; :func:`change_user_authorization` runs it again against the locked
+    row, where it is authoritative.
+    """
+    email_changes = user_in.email is not None and user_in.email != db_user.email
+    if email_changes and user_in.password is not None:
+        raise CombinedCredentialChange("email_password_change_combined")
 
 
 @dataclass(frozen=True)
@@ -290,32 +316,10 @@ def _enforce_last_superuser_invariant(
         raise LastSuperuserError("last_superuser_required")
 
 
-def _revoke_and_enqueue_authorization_change(
-    session: Session, db_user: User
-) -> list[RevocationOutbox]:
-    """Bump the generation, drop the user's sessions, and enqueue the side effects.
-
-    Records the Redis blacklist + user-wide v2 event as durable outbox rows
-    committed atomically with the DB revocation; a post-commit worker drains them
-    (3.5.2). This replaces the best-effort post-commit push on the role-change
-    path — the database delete is already authoritative (3.5.4).
-    """
-    new_generation = GenerationController.bump_user_generation(db_user)
-    targets: list[RevocationTarget]
-    targets, _ = SessionController.capture_and_delete_user_sessions(session, db_user.id)
-    return OutboxController.enqueue_role_change_effects(
-        session,
-        user_id=db_user.id,
-        auth_generation=new_generation,
-        targets=targets,
-    )
-
-
 def change_user_authorization(
     *,
     session: Session,
-    actor_id: object,
-    actor_role: RoleType,
+    actor: TokenEvidence,
     db_user: User,
     user_in: UserUpdate,
 ) -> AuthorizationChangeResult:
@@ -326,45 +330,96 @@ def change_user_authorization(
     matrix are enforced under the lock, the generation is bumped, sessions
     revoked, and the revocation side effects enqueued to the durable outbox on any
     authorization transition, and the owner's API keys are revoked on
-    deactivation — all committed once. A pure profile update takes no lock and
-    revokes nothing. Returns an :class:`AuthorizationChangeResult` carrying the
-    refreshed user, its current generation, and whether revocation was enqueued.
+    deactivation, an applied email change, or a password set (S1E) — all
+    committed once. A role change or reactivation keeps the keys. An applied
+    email change counts as such a transition and also clears
+    ``email_verified`` (S1A). A new ``password`` is
+    applied through the password mutation service (A4): it is refused for a
+    non-PASSWORD account (``PasswordNotAllowed``, nothing written) and, when
+    applied, counts as a transition too. One that would change the email
+    **and** set a password is refused (``CombinedCredentialChange``, nothing
+    written) against the locked row (S1B). Returns an
+    :class:`AuthorizationChangeResult` carrying the refreshed user, its
+    current generation, and whether revocation was enqueued.
+
+    Every update locks the policy row (when it can change the superuser set),
+    then the actor's and the target's rows in one statement ordered by id, and
+    re-decides the actor's token on them (:func:`lock_fresh_actor`, S1D). A
+    stale actor raises :class:`StaleCredential`; a locked actor that is no
+    longer an active canonical superuser raises :class:`ActorNotAuthorized`.
+    Either way nothing is written. The **locked actor row** — never the
+    token's claims — decides self-promotion and supplies the audit
+    ``actor_role`` (``N89``).
 
     A single ``edit`` privileged-action audit row is written **in this
-    transaction** for the mutated (non-owned) user record — ``actor_role`` comes
-    from the authenticated principal, never client input — so the mutation can
+    transaction** for the mutated (non-owned) user record, so the mutation can
     never commit without its forensic record (Phase 7).
     """
+    # Classified on the route's unlocked row only to decide whether the
+    # policy lock is needed; every decision below re-reads the locked rows.
+    needs_policy = _resolve_update_intent(db_user, user_in).affects_set
+    target_id = db_user.id
+    # The transaction starts at the lock (N78): an update that revokes API keys
+    # must not read them through the snapshot the route's own lookups fixed.
+    locked = lock_fresh_actor(
+        session,
+        actor,
+        target_ids=[target_id],
+        with_policy=needs_policy,
+        from_new_snapshot=True,
+    )
+    require_locked_superuser(locked.actor)
+    if locked.target(target_id) is None:
+        raise TargetUserNotFound("user_not_found")
+    policy = locked.policy
+    actor_row = locked.actor
     intent = _resolve_update_intent(db_user, user_in)
-    _reject_self_promotion(actor_id=actor_id, db_user=db_user, intent=intent)
-
-    policy: Optional[SecurityPolicy] = None
+    _reject_self_promotion(actor_id=actor_row.id, db_user=db_user, intent=intent)
     if intent.affects_set:
-        policy = acquire_superuser_set_lock(session)
-        _lock_user_row(session, db_user)
         _enforce_last_superuser_invariant(session, db_user, intent)
+    # Authoritative under the row lock: compared with the locked row's email
+    # right before mutating, so a concurrent email change is seen.
+    reject_combined_credential_change(db_user, user_in)
 
+    previous_email = db_user.email
+    password_changed = user_in.password is not None
+    if user_in.password is not None:
+        # The stored provider decides, never the client-supplied ``provider``.
+        apply_new_password(db_user, user_in.password)
     outcome = UserController.apply_user_update(db_user=db_user, user_in=user_in)
     if intent.active_requested:
         db_user.is_active = intent.intended_active
+    # An applied email change is an identity change (S1A, N17): the new
+    # address is unverified and every session issued for the old one is revoked.
+    email_changed = db_user.email != previous_email
+    if email_changed:
+        db_user.email_verified = False
 
-    authorization_changed = outcome.role_changed or intent.activation_changed
+    authorization_changed = (
+        outcome.role_changed
+        or intent.activation_changed
+        or email_changed
+        or password_changed
+    )
 
     enqueued: list[RevocationOutbox] = []
     if authorization_changed:
-        enqueued = _revoke_and_enqueue_authorization_change(session, db_user)
-    if intent.deactivated:
-        ApiKeyService.revoke_all_user_keys_in_tx(session, db_user.id)
+        # A deactivation is itself a transition, so this one call covers it.
+        enqueued = revoke_and_enqueue_authorization_change(
+            session,
+            db_user,
+            revoke_api_keys=(email_changed or password_changed or intent.deactivated),
+        ).effects
 
     session.add(db_user)
     if policy is not None and authorization_changed:
         _bump_policy_revision(policy)
-    # One durable edit audit row, atomic with the mutation (Phase 7). The actor's
-    # role is the authenticated principal's, and the user is its own owner.
+    # One durable edit audit row, atomic with the mutation (Phase 7). The
+    # actor's role is the locked row's, and the user is its own owner.
     record_privileged_action(
         session,
-        actor_user_id=actor_id,  # type: ignore[arg-type]
-        actor_role=actor_role,
+        actor_user_id=actor_row.id,
+        actor_role=actor_row.role,
         action=AuditAction.EDIT,
         table_name=User.__tablename__,
         row_pk=db_user.id,
@@ -374,7 +429,9 @@ def change_user_authorization(
     session.refresh(db_user)
 
     if authorization_changed:
-        _record_enqueued_metrics(enqueued)
+        record_enqueued_metrics(enqueued)
+    if password_changed:
+        log_password_changed(db_user, actor_id=actor.user_id)
     return AuthorizationChangeResult(
         user=db_user,
         auth_generation=db_user.auth_generation,
@@ -382,29 +439,89 @@ def change_user_authorization(
     )
 
 
+def create_user_as_superuser(
+    *,
+    session: Session,
+    actor: TokenEvidence,
+    user_create: UserCreate,
+) -> User:
+    """Create an account for a superadmin, re-decided under the actor's lock.
+
+    The actor's row is locked and its token re-decided (:func:`lock_fresh_actor`,
+    S1D); the **locked** row must still be an active canonical superuser, and
+    it supplies the audit ``actor_role``. The new row and its ``add`` audit row
+    commit together (Phase 7). An email another account holds raises
+    :class:`EmailAlreadyRegistered`; a stale or under-privileged actor raises
+    before anything is written.
+    """
+    locked = lock_fresh_actor(session, actor)
+    require_locked_superuser(locked.actor)
+    if UserController.get_user_by_email(session=session, email=user_create.email):
+        raise EmailAlreadyRegistered("email_already_registered")
+    user = UserController.build_user(session=session, user_create=user_create)
+    record_privileged_action(
+        session,
+        actor_user_id=locked.actor.id,
+        actor_role=locked.actor.role,
+        action=AuditAction.ADD,
+        table_name=User.__tablename__,
+        row_pk=user.id,
+        target_owner_id=user.id,
+    )
+    session.commit()
+    session.refresh(user)
+    return user
+
+
 def delete_user_account(
     *,
     session: Session,
-    actor_id: object,
-    actor_role: RoleType,
-    db_user: User,
+    actor: TokenEvidence,
+    target_id: uuid.UUID,
+    block_google_identity: bool = False,
+    self_service: bool = False,
 ) -> None:
     """Hard-delete a user as the route-owned superuser-set transaction (3.5.3).
 
-    Acquires the lock, enforces the last-superuser invariant, writes the durable
-    deletion tombstone, revokes the user's sessions, deletes the row (cascading
-    its API keys and remaining sessions), bumps the policy revision, and commits
-    once. Self-deletion is permitted subject only to the last-superuser rule
-    (3.10); the durable tombstone makes every token ever minted for the subject
-    revoked (3.5.1).
+    Acquires the policy lock, then the actor's and the target's rows in one
+    statement ordered by id, and re-decides the actor's token on them
+    (:func:`lock_fresh_actor`, S1D). The **locked actor row** decides: an
+    admin deletion (``self_service=False``) needs an active canonical
+    superuser (:class:`ActorNotAuthorized`); a self-service deletion
+    (``self_service=True``, the actor deleting their own account) is refused
+    for a superuser (:class:`SuperuserSelfDeletion`). It then enforces the
+    last-superuser invariant, writes the durable deletion tombstone, revokes
+    the user's sessions, enqueues the revocation side effects (Redis
+    blacklist + user-wide v2 event) to the durable outbox at the terminal
+    generation, deletes the row (cascading its API keys and remaining
+    sessions), bumps the policy revision, and commits once. The durable
+    tombstone makes every token ever minted for the subject revoked (3.5.1).
+    Self-service and admin deletion both run this one transaction (``D-j``).
+
+    ``block_google_identity`` is the admin decision to ban: for a GOOGLE
+    account it also records a block marker for its Google ``sub``, so the
+    identity cannot provision a new account until an audited unblock. A user
+    deleting their own account passes ``False`` and may come back.
 
     A single ``delete`` privileged-action audit row is written **in this
     transaction**, capturing the target's id/owner **before** the row is removed
     (the audit has no FK to the user, so it outlives the deletion, 3.5.1). The
-    ``actor_role`` comes from the authenticated principal, never client input.
+    ``actor_role`` is the locked actor row's, never the token's claims.
     """
-    policy = acquire_superuser_set_lock(session)
-    _lock_user_row(session, db_user)
+    if self_service and target_id != actor.user_id:
+        raise TargetUserNotFound("user_not_found")
+    locked = lock_fresh_actor(session, actor, target_ids=[target_id], with_policy=True)
+    actor_row = locked.actor
+    if self_service:
+        if has_superuser_privileges(actor_row.role, actor_row.is_superuser):
+            raise SuperuserSelfDeletion("superuser_self_deletion")
+    else:
+        require_locked_superuser(actor_row)
+    db_user = locked.target(target_id)
+    if db_user is None:
+        raise TargetUserNotFound("user_not_found")
+    policy = locked.policy
+    assert policy is not None  # nosec B101 - with_policy=True always locks it
     if is_active_canonical_superuser(db_user):
         if count_active_canonical_superusers(session, exclude_user_id=db_user.id) == 0:
             raise LastSuperuserError("last_superuser_required")
@@ -413,15 +530,35 @@ def delete_user_account(
     # audit row in the same transaction as the delete (Phase 7).
     record_privileged_action(
         session,
-        actor_user_id=actor_id,  # type: ignore[arg-type]
-        actor_role=actor_role,
+        actor_user_id=actor_row.id,
+        actor_role=actor_row.role,
         action=AuditAction.DELETE,
         table_name=User.__tablename__,
         row_pk=db_user.id,
         target_owner_id=db_user.id,
     )
-    GenerationController.write_deletion_tombstone(session=session, user=db_user)
-    SessionController.capture_and_delete_user_sessions(session, db_user.id)
+    tombstone = GenerationController.write_deletion_tombstone(
+        session=session, user=db_user
+    )
+    targets, _ = SessionController.capture_and_delete_user_sessions(session, db_user.id)
+    enqueued = OutboxController.enqueue_role_change_effects(
+        session,
+        user_id=db_user.id,
+        auth_generation=tombstone.terminal_generation,
+        targets=targets,
+    )
+    if (
+        block_google_identity
+        and db_user.provider == AuthProviderType.GOOGLE
+        and db_user.oauth_user_id
+    ):
+        IdentityBlockController.block(
+            session,
+            provider=AuthProviderType.GOOGLE,
+            subject=db_user.oauth_user_id,
+            user_id=db_user.id,
+        )
     session.delete(db_user)
     _bump_policy_revision(policy)
     session.commit()
+    record_enqueued_metrics(enqueued)

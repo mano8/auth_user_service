@@ -4,9 +4,13 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 
 from auth_user_service.db_models.sessions import ClientSessionCreate
+from auth_user_service.services.actor_lock import OwnerNotLocked
 from auth_user_service.services.client_sessions import SessionController
+from tests.utils.fresh import lock_owner
 
 
 def _make_session_create(jti: str | None = None) -> ClientSessionCreate:
@@ -25,7 +29,7 @@ class TestCreateClientSession:
 
         result = SessionController.create_client_session(
             session=db_session,
-            current_user=sample_user,
+            owner=lock_owner(db_session, sample_user),
             session_data=session_data,
         )
 
@@ -40,7 +44,7 @@ class TestCreateClientSession:
 
         result = SessionController.create_client_session(
             session=db_session,
-            current_user=sample_user,
+            owner=lock_owner(db_session, sample_user),
             session_data=_make_session_create(),
         )
 
@@ -54,7 +58,7 @@ class TestCreateClientSession:
 
         result = SessionController.create_client_session(
             session=db_session,
-            current_user=sample_user,
+            owner=lock_owner(db_session, sample_user),
             session_data=session_data,
         )
 
@@ -71,7 +75,7 @@ class TestCreateClientSession:
 
         result = SessionController.create_client_session(
             session=db_session,
-            current_user=sample_user,
+            owner=lock_owner(db_session, sample_user),
             session_data=_make_session_create(),
         )
 
@@ -92,7 +96,7 @@ class TestCreateClientSession:
 
         result = SessionController.create_client_session(
             session=db_session,
-            current_user=sample_user,
+            owner=lock_owner(db_session, sample_user),
             session_data=session_data,
         )
 
@@ -242,28 +246,70 @@ class TestIsSessionRevoked:
         assert result is False
 
 
+class TestSessionWritersRequireTheOwnerLock:
+    """``create_client_session`` refuses a caller without the owner lock (S1F)."""
+
+    def test_an_unlocked_user_is_refused_before_anything_is_written(
+        self, db_session, sample_user
+    ):
+        with pytest.raises(OwnerNotLocked):
+            SessionController.create_client_session(
+                session=db_session,
+                owner=sample_user,
+                session_data=_make_session_create(),
+            )
+        assert (
+            SessionController.get_user_active_sessions(db_session, sample_user.id) == []
+        )
+
+    def test_a_lock_released_by_a_commit_is_refused(self, db_session, sample_user):
+        owner = lock_owner(db_session, sample_user)
+        db_session.commit()  # ends the transaction, and with it the lock
+
+        with pytest.raises(OwnerNotLocked):
+            SessionController.create_client_session(
+                session=db_session,
+                owner=owner,
+                session_data=_make_session_create(),
+            )
+
+    def test_a_lock_taken_in_another_session_is_refused(
+        self, db_engine, db_session, sample_user
+    ):
+        from sqlmodel import Session
+
+        with Session(db_engine) as other:
+            owner = lock_owner(other, sample_user)
+            with pytest.raises(OwnerNotLocked):
+                SessionController.create_client_session(
+                    session=db_session,
+                    owner=owner,
+                    session_data=_make_session_create(),
+                )
+            other.rollback()
+
+
 class TestPurgeExpiredSessions:
     def test_deletes_expired_sessions(
         self, db_session, sample_user, expired_client_session
     ):
-        current_user = MagicMock()
-        current_user.id = sample_user.id
-
         deleted = SessionController.purge_expired_sessions(
-            session=db_session, current_user=current_user
+            db_session, lock_owner(db_session, sample_user)
         )
 
         assert deleted >= 1
 
     def test_returns_zero_when_nothing_expired(self, db_session, sample_user):
-        current_user = MagicMock()
-        current_user.id = uuid.uuid4()  # user with no sessions
-
         deleted = SessionController.purge_expired_sessions(
-            session=db_session, current_user=current_user
+            db_session, lock_owner(db_session, sample_user)
         )
 
         assert deleted == 0
+
+    def test_refuses_an_owner_that_is_not_locked(self, db_session, sample_user):
+        """Session expiry is a session writer: no lock, no delete (S1F)."""
+        with pytest.raises(OwnerNotLocked):
+            SessionController.purge_expired_sessions(db_session, sample_user)
 
 
 class TestGetUserActiveSessions:

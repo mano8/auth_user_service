@@ -18,6 +18,7 @@ import auth_user_service.services.auth as _auth_module
 from auth_user_service.core.key_ids import derive_kid
 from auth_user_service.db_models.sessions import ClientSession
 from auth_user_service.services.auth import AuthController, _resolve_kid
+from tests.utils.fresh import lock_owner
 
 # A real 2048-bit public key: since W1.1 the fallback digests the SPKI **DER**
 # bytes, so the placeholder PEM these tests used to carry no longer parses.
@@ -223,6 +224,7 @@ class TestCreateAuthTokens:
         user.email_verified = True
         user.is_superuser = False
         user.role = "user"
+        user.auth_generation = 1
 
         access_token, refresh_token, jti = AuthController.create_auth_tokens(user=user)
 
@@ -268,6 +270,7 @@ class TestCreateAuthTokens:
         user.email_verified = True
         user.is_superuser = False
         user.role = "user"
+        user.auth_generation = 1
 
         _, _, jti = AuthController.create_auth_tokens(user=user)
 
@@ -411,7 +414,7 @@ class TestCreateAuthSession:
 
         session_item = AuthController.create_auth_session(
             session=db_session,
-            user=sample_user,
+            owner=lock_owner(db_session, sample_user),
             jti=jti,
             refresh_token=refresh_token,
         )
@@ -433,7 +436,7 @@ class TestCreateAuthSession:
 
         session_item = AuthController.create_auth_session(
             session=db_session,
-            user=sample_user,
+            owner=lock_owner(db_session, sample_user),
             jti=jti + "_ext",
             refresh_token=refresh_token,
             external_token=ext,
@@ -444,13 +447,13 @@ class TestCreateAuthSession:
         assert session_item.external_token_expires_at is not None
 
 
-class TestReloadPersistedUserForSigning:
-    """Fresh, row-locked re-read of the persisted user before signing (3.4)."""
+class TestLockOwnerForSigning:
+    """Fresh, row-locked re-read of the persisted owner before signing (3.4, S1F)."""
 
     def test_returns_current_persisted_row(self, db_session, sample_user):
         # A concurrent write commits a role change; the fresh re-read must see it
         # even though an identity-map object was populated earlier in the request.
-        cached = AuthController.reload_persisted_user_for_signing(
+        cached = AuthController.lock_owner_for_signing(
             session=db_session, user_id=sample_user.id
         )
         assert cached is not None
@@ -458,15 +461,17 @@ class TestReloadPersistedUserForSigning:
         db_session.add(sample_user)
         db_session.commit()
 
-        reloaded = AuthController.reload_persisted_user_for_signing(
+        reloaded = AuthController.lock_owner_for_signing(
             session=db_session, user_id=sample_user.id
         )
         assert reloaded is not None
-        assert reloaded.role == RoleType.WRITER
+        assert reloaded.user.role == RoleType.WRITER
+        # The lock is the one session writers demand: held in this transaction.
+        assert reloaded.transaction is db_session.get_transaction()
 
     def test_missing_user_returns_none(self, db_session):
         assert (
-            AuthController.reload_persisted_user_for_signing(
+            AuthController.lock_owner_for_signing(
                 session=db_session, user_id=uuid.uuid4()
             )
             is None

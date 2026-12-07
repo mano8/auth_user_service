@@ -46,10 +46,13 @@ from auth_user_service.services.security_preflight import SecurityRepairControll
 from tests.integration.database._factories import (
     issue_session,
     jti,
+    login_actor,
     make_api_key,
+    make_superuser,
     make_user,
     aware_utc,
 )
+from tests.utils.fresh import lock_owner
 
 pytestmark = pytest.mark.database_integration
 
@@ -212,7 +215,12 @@ def test_expired_session_purge_persists(it_session: Session) -> None:
     it_session.add(issued)
     it_session.commit()
 
-    deleted = SessionController.purge_expired_sessions(it_session, user)
+    # Under the owner's row lock like every session writer (S1F); the caller
+    # owns the commit.
+    deleted = SessionController.purge_expired_sessions(
+        it_session, lock_owner(it_session, user)
+    )
+    it_session.commit()
 
     assert deleted == 1
     assert _session_row(it_session, jti("expired")) is None
@@ -235,8 +243,7 @@ def test_role_change_denies_the_prior_session_and_commits_the_outbox_atomically(
 
     result = change_user_authorization(
         session=it_session,
-        actor_id=uuid.uuid4(),
-        actor_role=RoleType.SUPERADMIN,
+        actor=login_actor(it_session, make_superuser(it_session)),
         db_user=user,
         user_in=UserUpdate(role=RoleType.READER),
     )
@@ -265,8 +272,7 @@ def test_deactivation_revokes_api_keys_in_the_same_transaction(
 
     change_user_authorization(
         session=it_session,
-        actor_id=uuid.uuid4(),
-        actor_role=RoleType.SUPERADMIN,
+        actor=login_actor(it_session, make_superuser(it_session)),
         db_user=user,
         user_in=UserUpdate(is_active=False),
     )
@@ -286,11 +292,11 @@ def test_reactivation_never_replays_a_revoked_session_or_key(
     key_id = make_api_key(it_session, user).id
     issue_session(it_session, user, jti=jti("reactivation"))
 
+    admin = login_actor(it_session, make_superuser(it_session))
     for is_active in (False, True):
         change_user_authorization(
             session=it_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
+            actor=admin,
             db_user=user,
             user_in=UserUpdate(is_active=is_active),
         )
@@ -316,9 +322,8 @@ def test_deletion_denies_through_the_durable_tombstone(
 
     delete_user_account(
         session=it_session,
-        actor_id=uuid.uuid4(),
-        actor_role=RoleType.SUPERADMIN,
-        db_user=user,
+        actor=login_actor(it_session, make_superuser(it_session)),
+        target_id=user_id,
     )
 
     with Session(second_engine) as other:

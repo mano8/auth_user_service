@@ -7,9 +7,12 @@ import uuid as _uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 
+from auth_user_service.core.config import settings
+from auth_user_service.routes import login as login_routes
 from auth_user_service.routes.oauth_login import (
+    _AUTH_CODE_PAYLOAD_MAX,
     ExchangeRequest,
     _build_cors_origin_regex,
     _uri_prefix_match_any,
@@ -48,7 +51,7 @@ def _login_settings(**overrides):
     m = MagicMock()
     m.OAUTH_ALLOWED_REDIRECT_SCHEMES = ["chrome-extension://"]
     m.OAUTH_ALLOWED_REDIRECT_PREFIXES = []
-    m.GOOGLE_OAUTH_REDIRECT_URI = ""
+    m.GOOGLE_OAUTH_REDIRECT_URI = "https://example.com/callback"
     for k, v in overrides.items():
         setattr(m, k, v)
     return m
@@ -223,6 +226,26 @@ class TestGetGoogleLoginUrl:
                 )
         assert exc.value.status_code == 400
         assert "code_challenge" in exc.value.detail
+
+    @pytest.mark.anyio
+    async def test_empty_callback_uri_fails_closed_before_redis(self):
+        """No GOOGLE_OAUTH_REDIRECT_URI → 503; no redirect_uri-less URL is built (S1)."""
+        s = _login_settings(GOOGLE_OAUTH_REDIRECT_URI="")
+        with (
+            patch("auth_user_service.routes.oauth_login.settings", s),
+            patch("auth_user_service.routes.oauth_login.get_redis_client") as redis,
+            patch(
+                "auth_user_service.routes.oauth_login.AuthController.get_google_login_url"
+            ) as build_url,
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await get_google_login_url(
+                    redirect_target=_VALID_REDIRECT,
+                    code_challenge=_VALID_CODE_CHALLENGE,
+                )
+        assert exc.value.status_code == 503
+        redis.assert_not_called()
+        build_url.assert_not_called()
 
     @pytest.mark.anyio
     async def test_http_redirect_rejected_by_default(self):
@@ -497,7 +520,7 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(req, body)
+                await exchange_auth_code(req, body, Response())
         assert exc.value.status_code == 503
         mock_metrics.auth_code_exchange_total.labels(
             result="redis_unavailable"
@@ -521,7 +544,7 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(_mock_request(), body)
+                await exchange_auth_code(_mock_request(), body, Response())
         assert exc.value.status_code == 429
 
     @pytest.mark.anyio
@@ -542,7 +565,7 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(_mock_request(), body)
+                await exchange_auth_code(_mock_request(), body, Response())
         assert exc.value.status_code == 400
         assert "verifier" in exc.value.detail
 
@@ -569,7 +592,7 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(_mock_request(), body)
+                await exchange_auth_code(_mock_request(), body, Response())
         assert exc.value.status_code == 400
         mock_metrics.auth_code_exchange_total.labels(
             result="expired_or_invalid"
@@ -594,7 +617,9 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(_mock_request(origin="https://evil.com"), body)
+                await exchange_auth_code(
+                    _mock_request(origin="https://evil.com"), body, Response()
+                )
         assert exc.value.status_code == 400
         assert "Origin" in exc.value.detail
 
@@ -623,7 +648,7 @@ class TestExchangeAuthCode:
         ):
             with pytest.raises(HTTPException) as exc:
                 await exchange_auth_code(
-                    _mock_request(origin="unsupported://host"), body
+                    _mock_request(origin="unsupported://host"), body, Response()
                 )
         # CORS check skipped → falls through to pop → 400 expired (not 400 origin)
         assert exc.value.status_code == 400
@@ -653,7 +678,9 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(_mock_request(origin=valid_origin), body)
+                await exchange_auth_code(
+                    _mock_request(origin=valid_origin), body, Response()
+                )
         # Origin passes → fails at pop (expired code)
         assert exc.value.status_code == 400
         assert "Origin" not in exc.value.detail
@@ -681,7 +708,7 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(_mock_request(origin=""), body)
+                await exchange_auth_code(_mock_request(origin=""), body, Response())
         assert exc.value.status_code == 400
         assert "Origin" not in exc.value.detail
 
@@ -714,7 +741,7 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(_mock_request(), body)
+                await exchange_auth_code(_mock_request(), body, Response())
         assert exc.value.status_code == 400
         mock_metrics.auth_code_exchange_total.labels(
             result="expired_or_invalid"
@@ -723,7 +750,7 @@ class TestExchangeAuthCode:
     @pytest.mark.anyio
     async def test_oversized_payload_raises_400_with_metric(self):
         mock_auth_code = MagicMock()
-        mock_auth_code.pop.return_value = "x" * 8193  # > _AUTH_CODE_PAYLOAD_MAX
+        mock_auth_code.pop.return_value = "x" * (_AUTH_CODE_PAYLOAD_MAX + 1)
         mock_metrics = MagicMock()
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
@@ -749,7 +776,7 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(_mock_request(), body)
+                await exchange_auth_code(_mock_request(), body, Response())
         assert exc.value.status_code == 400
         mock_metrics.auth_code_exchange_total.labels(
             result="expired_or_invalid"
@@ -786,7 +813,7 @@ class TestExchangeAuthCode:
             ),
         ):
             with pytest.raises(HTTPException) as exc:
-                await exchange_auth_code(_mock_request(), body)
+                await exchange_auth_code(_mock_request(), body, Response())
         assert exc.value.status_code == 400
         assert "PKCE" in exc.value.detail
         mock_metrics.auth_code_exchange_total.labels(
@@ -821,7 +848,7 @@ class TestExchangeAuthCode:
                 return_value=mock_metrics,
             ),
         ):
-            result = await exchange_auth_code(_mock_request(), body)
+            result = await exchange_auth_code(_mock_request(), body, Response())
         assert "code_challenge" not in result
         assert result["access_token"] == "tok-123"
         mock_metrics.auth_code_exchange_total.labels(
@@ -856,6 +883,123 @@ class TestExchangeAuthCode:
                 return_value=mock_auth_code,
             ),
         ):
-            result = await exchange_auth_code(_mock_request(), body)
+            result = await exchange_auth_code(_mock_request(), body, Response())
         assert "access_token" in result
         assert "code_challenge" not in result
+
+
+# ---------------------------------------------------------------------------
+# exchange_auth_code — Google cookies are set here, not on the callback (S1F)
+# ---------------------------------------------------------------------------
+
+
+def _payload_with_refresh(refresh: object = "refresh-123") -> str:
+    payload = json.loads(_valid_exchange_payload())
+    payload["refresh_token"] = refresh
+    return json.dumps(payload)
+
+
+async def _exchange_with(raw_payload: str, response: Response) -> dict:
+    mock_auth_code = MagicMock()
+    mock_auth_code.pop.return_value = raw_payload
+    body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
+    with (
+        patch("auth_user_service.routes.oauth_login.settings", _exchange_settings()),
+        patch(
+            "auth_user_service.routes.oauth_login.get_redis_client",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+            return_value=_mock_rate_limiter(),
+        ),
+        patch(
+            "auth_user_service.routes.oauth_login.AuthCodeStore",
+            return_value=mock_auth_code,
+        ),
+    ):
+        return await exchange_auth_code(_mock_request(), body, response)
+
+
+def _cookies(response: Response) -> dict[str, str]:
+    """``name -> full Set-Cookie header`` of *response*."""
+    return {
+        value.decode().split("=", 1)[0]: value.decode()
+        for name, value in response.raw_headers
+        if name == b"set-cookie"
+    }
+
+
+class TestExchangeSetsGoogleCookies:
+    @pytest.mark.anyio
+    async def test_sets_the_refresh_cookie_and_strips_it_from_the_body(
+        self,
+    ) -> None:
+        response = Response()
+        body = await _exchange_with(_payload_with_refresh(), response)
+
+        assert "refresh_token" not in body
+        assert "code_challenge" not in body
+        assert body["access_token"] == "tok-123"
+        cookies = _cookies(response)
+        # The access token travels in the body only, as for a password login.
+        assert set(cookies) == {"refresh_token"}
+        header = cookies["refresh_token"]
+        assert header.startswith("refresh_token=refresh-123;")
+        # The password login's attributes (S1G, N128).
+        assert "HttpOnly" in header
+        assert "SameSite=strict" in header
+        assert "Max-Age=" in header
+
+    @pytest.mark.anyio
+    async def test_the_refresh_cookie_matches_the_password_login(self) -> None:
+        """Both login paths set one cookie with the same attributes."""
+        response = Response()
+        await _exchange_with(_payload_with_refresh(), response)
+        google = _cookies(response)["refresh_token"].split(";", 1)[1]
+
+        password = Response()
+        password.set_cookie(
+            key="refresh_token",
+            value="refresh-123",
+            httponly=True,
+            secure=login_routes._SECURE_COOKIE,
+            samesite="strict",
+            max_age=settings.REFRESH_TOKEN_COOKIE_EXPIRE_SECONDS,
+        )
+        assert google == _cookies(password)["refresh_token"].split(";", 1)[1]
+
+    @pytest.mark.anyio
+    async def test_a_payload_from_an_earlier_version_sets_no_cookie(
+        self,
+    ) -> None:
+        """A code stored before the upgrade has no refresh token to set."""
+        response = Response()
+        body = await _exchange_with(_valid_exchange_payload(), response)
+
+        assert body["access_token"] == "tok-123"
+        assert _cookies(response) == {}
+
+    @pytest.mark.anyio
+    async def test_a_non_string_token_is_never_set(self) -> None:
+        response = Response()
+        await _exchange_with(_payload_with_refresh(refresh=123), response)
+
+        assert _cookies(response) == {}
+
+    @pytest.mark.anyio
+    async def test_a_refused_exchange_sets_no_cookie(self) -> None:
+        response = Response()
+        with pytest.raises(HTTPException):
+            await _exchange_with(
+                _payload_with_refresh().replace(_VALID_CHALLENGE, "x" * 43), response
+            )
+        assert _cookies(response) == {}
+
+    @pytest.mark.anyio
+    async def test_never_sets_an_access_token_cookie(self) -> None:
+        payload = json.loads(_payload_with_refresh())
+        response = Response()
+        await _exchange_with(json.dumps(payload), response)
+
+        assert "access_token" not in _cookies(response)

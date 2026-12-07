@@ -9,7 +9,7 @@ import uvicorn
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from fastapi.middleware.cors import CORSMiddleware
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -19,6 +19,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from auth_user_service.routes import api_router
 from auth_user_service.core.config import settings
+from auth_user_service.core.client_ip import TrustedProxyMiddleware
 from auth_user_service.events import get_hub, init_hub
 from auth_user_service.events import metrics as _event_metrics
 from auth_user_service.services import outbox_metrics as _outbox_metrics
@@ -426,6 +427,13 @@ if settings.ALLOWED_HOSTS:
         _allowed_hosts = [*_allowed_hosts, "testserver"]
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts)
 
+# TrustedProxyMiddleware — the one client-IP source (S1B, N54/N120), added last
+# so it is the outermost layer and every later one (logs, metrics, rate
+# limiters) sees the address it resolved. Forwarded headers count only when the
+# raw TCP peer is inside TRUSTED_PROXY_IPS; uvicorn runs with
+# --no-proxy-headers, so nothing else rewrites the address.
+app.add_middleware(TrustedProxyMiddleware)
+
 app.include_router(api_router, prefix=settings.API_PREFIX)
 
 # Standard service triad (auth-sdk-m8 >= 1.4.0): the issuer mounts the shared
@@ -462,12 +470,14 @@ if settings.METRICS_ENABLED:
 async def custom_error_handler(
     request: Request, exc: StarletteHTTPException
 ) -> Response:
-    """Redirect OAuth error pages; return JSON for all other HTTP exceptions."""
-    from_path = request.url.path
-    if any(x in from_path for x in ["login_success", "oauth-callback"]):
-        redirect = RedirectResponse(url=request.url_for("google_auth_login"))
-        request.session["error"] = str(exc)
-        return redirect
+    """Return every HTTP exception as JSON, the Google callback included.
+
+    The callback's errors used to be redirected to a ``google_auth_login`` route
+    that no longer exists, so each one surfaced as a ``500`` instead of its own
+    status — which hid the generic ``400`` a refused Google login must return
+    (S1).
+    """
+    del request  # the response does not depend on the request
     headers = dict(exc.headers) if exc.headers else {}
     return JSONResponse(
         status_code=exc.status_code,

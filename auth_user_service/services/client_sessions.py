@@ -16,10 +16,10 @@ from collections.abc import Sequence
 from sqlmodel import Session, col, select, delete
 from auth_sdk_m8.schemas.user_events import SessionRevokedEvent
 from auth_user_service.core.config import settings
-from auth_user_service.db_models.users import User
 from auth_user_service.db_models.sessions import ClientSessionCreate, ClientSession
 from auth_user_service.core.client import RedisRefreshStore, RedisSessionManager
-from auth_user_service.core.deps import CurrentUser, get_redis_client
+from auth_user_service.core.deps import get_redis_client
+from auth_user_service.services.actor_lock import LockedOwner, require_locked_owner
 from auth_user_service.events import EVENT_SESSION_REVOKED, emit
 
 logger = logging.getLogger(__name__)
@@ -43,23 +43,41 @@ class SessionController:
 
     @staticmethod
     def create_client_session(
-        *, session: Session, current_user: User, session_data: ClientSessionCreate
+        *,
+        session: Session,
+        owner: LockedOwner,
+        session_data: ClientSessionCreate,
+        session_family: Optional[str] = None,
     ) -> ClientSession:
-        """
-        Persist a new session for the current user, storing both
-        internal JWT tokens and external Google tokens, and
-        register the internal JTI in Redis for revocation.
+        """Write the owner's one session row, under its row lock; commit.
+
+        Persists the internal JWT identifiers and the external Google tokens.
+        *owner* comes from
+        :func:`~auth_user_service.services.actor_lock.lock_session_owner` in
+        this transaction (S1F, ``N98``): login, the Google callback, and
+        refresh are then ordered with each other and with every revocation,
+        so the live row is always the later writer's. A caller without that
+        lock gets :class:`~auth_user_service.services.actor_lock.OwnerNotLocked`
+        before anything is read. The commit releases the lock.
 
         Args:
             session (Session): SQLModel DB session.
-            current_user (User): Authenticated user.
+            owner: The session owner, locked in this transaction.
             session_data (ClientSessionCreate): Session details.
+            session_family: The session family the tokens carry as ``sid``:
+                new at login, the presented one on rotation (S1D).
 
         Returns:
             ClientSession: The newly created session record.
         """
-        statement = select(ClientSession).where(
-            ClientSession.user_id == current_user.id
+        current_user = require_locked_owner(session, owner)
+        # A locking read: on MySQL/MariaDB ``REPEATABLE READ`` a plain read
+        # could return an older snapshot than the row the owner lock protects.
+        statement = (
+            select(ClientSession)
+            .where(col(ClientSession.user_id) == current_user.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         db_session = session.exec(statement).first()
         # Stamp the owner's current authorization generation at issuance so a
@@ -80,6 +98,7 @@ class SessionController:
                 session_data.external_token_expires_at
             )
             db_session.auth_generation = current_generation
+            db_session.session_family = session_family
         else:
             db_session = ClientSession(
                 user_id=current_user.id,
@@ -93,6 +112,7 @@ class SessionController:
                 external_token_expires_at=session_data.external_token_expires_at,
                 revoked=False,
                 auth_generation=current_generation,
+                session_family=session_family,
             )
         session.add(db_session)
         session.commit()
@@ -210,36 +230,32 @@ class SessionController:
             )
 
     @staticmethod
-    def purge_expired_sessions(
-        session: Session,
-        current_user: CurrentUser,
-    ) -> int:
-        """
-        Remove expired sessions from the database.
+    def purge_expired_sessions(session: Session, owner: LockedOwner) -> int:
+        """Delete the owner's expired session rows — under its lock, no commit.
 
-        Sessions are considered expired if their
-        `refresh_expires_at` is before the current time.
+        Sessions are expired when their ``refresh_expires_at`` is in the past.
+        Session expiry is a session writer like any other (S1F), so *owner*
+        must be locked in this transaction; the caller commits.
 
         Args:
             session: SQLModel DB session.
+            owner: The session owner, locked in this transaction.
 
         Returns:
             Number of sessions deleted.
         """
+        user = require_locked_owner(session, owner)
         # ``refresh_expires_at`` is an aware UTC column (see its description
         # on ``ClientSessionBase``), so the bound it is compared against must
         # be aware too; stripping the tzinfo here dated from when the column
         # stored naive values and SQLAlchemy 2.0.54 now refuses it outright.
         now = datetime.now(timezone.utc)
         stmt = delete(ClientSession).where(
-            col(ClientSession.user_id) == current_user.id,
+            col(ClientSession.user_id) == user.id,
             col(ClientSession.refresh_expires_at) < now,
         )
         result = session.exec(stmt)
-        deleted = result.rowcount or 0
-        if deleted:
-            session.commit()
-        return deleted
+        return int(result.rowcount or 0)
 
     @staticmethod
     def get_user_active_sessions(
