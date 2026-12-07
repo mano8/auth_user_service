@@ -35,6 +35,7 @@ from auth_user_service.core.client import (
 from auth_user_service.core.deps import get_redis_client
 from auth_user_service.core.config import settings
 from auth_sdk_m8.observability.metrics import get as _get_metrics
+from auth_sdk_m8.utils.profile import normalize_profile_fields
 
 from auth_sdk_m8.schemas.auth import ExternalTokensData
 
@@ -43,6 +44,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/google-auth", tags=["google-auth"])
 
 _REFRESH_TTL_SECONDS = settings.REFRESH_TOKEN_EXPIRE_MINUTES * 60
+
+# A plain-http avatar URL is kept only on a local development issuer, as a
+# plain-http Google redirect URI is (S1FA).
+_ALLOW_HTTP_AVATAR = settings.ENVIRONMENT == "local"
 
 # One detail for every identity/account-state refusal (S1): the response never
 # says which rule fired, so it cannot be used to learn whether an email holds a
@@ -161,7 +166,21 @@ def _build_auth_code_payload(
     The payload carries the refresh token as well (S1F): the exchange pops it,
     sets both cookies, and strips it from the response body, as it strips the
     ``code_challenge``.
+
+    The ``user`` object comes only from the SDK's provider-neutral
+    :func:`~auth_sdk_m8.utils.profile.normalize_profile_fields` (S1FA, N131):
+    each field is a value the client's exchange schema accepts, or ``null``,
+    never ``""``. A missing name or avatar is ``null``; an avatar that is not
+    an absolute ``https`` URL (``http`` too under ``ENVIRONMENT=local``) of at
+    most 255 characters is ``null``, never truncated; a missing email raises
+    before the code is stored.
     """
+    profile = normalize_profile_fields(
+        login.full_name,
+        login.email,
+        login.avatar,
+        allow_http=_ALLOW_HTTP_AVATAR,
+    )
     expires_at_ms = int((datetime.now(timezone.utc) + access_delta).timestamp() * 1000)
     auth_code = str(_uuid.uuid4())
     auth_payload = json.dumps(
@@ -172,10 +191,9 @@ def _build_auth_code_payload(
             "refresh_token": login.refresh_token,
             "expires_at": expires_at_ms,
             "user": {
-                # Bounded to prevent oversized Redis payloads / UI rendering issues.
-                "name": (login.full_name or "")[:128],
-                "email": (login.email or "")[:254],
-                "avatar": (login.avatar or "")[:512],
+                "name": profile.name,
+                "email": profile.email,
+                "avatar": profile.avatar,
             },
             "code_challenge": code_challenge,
         }

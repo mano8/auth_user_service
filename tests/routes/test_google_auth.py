@@ -217,19 +217,30 @@ class TestIncOauthMetric:
 
 
 # ---------------------------------------------------------------------------
-# _build_auth_code_payload (smoke — tests truncation branches)
+# _build_auth_code_payload (S1FA: every user field is accepted, or null)
 # ---------------------------------------------------------------------------
 
 
-def _login(full_name: str = "Test User", avatar: str | None = None) -> GoogleLogin:
+def _login(
+    full_name: str | None = "Test User",
+    avatar: str | None = None,
+    email: str | None = "test@example.com",
+) -> GoogleLogin:
     return GoogleLogin(
         access_token="tok",
         refresh_token="refresh-tok",
         jti="jti-1",
         full_name=full_name,
-        email="test@example.com",
+        email=email,
         avatar=avatar,
     )
+
+
+def _payload_user(login: GoogleLogin) -> dict:
+    _, payload_json = _build_auth_code_payload(
+        login, access_delta=timedelta(hours=1), code_challenge="challenge"
+    )
+    return json.loads(payload_json)["user"]
 
 
 class TestBuildAuthCodePayload:
@@ -252,14 +263,55 @@ class TestBuildAuthCodePayload:
         )
         assert json.loads(payload_json)["refresh_token"] == "refresh-tok"
 
-    def test_missing_avatar_uses_empty_string(self) -> None:
-        _, payload_json = _build_auth_code_payload(
-            _login(avatar=None),
-            access_delta=timedelta(hours=1),
-            code_challenge="challenge",
+    def test_missing_avatar_and_name_are_null(self) -> None:
+        """N131: a Google-created account has no avatar; never send ``""``."""
+        user = _payload_user(_login(full_name=None, avatar=None))
+        assert user == {"name": None, "email": "test@example.com", "avatar": None}
+
+    def test_empty_avatar_and_name_are_null(self) -> None:
+        user = _payload_user(_login(full_name="   ", avatar=""))
+        assert user["name"] is None
+        assert user["avatar"] is None
+
+    def test_values_are_kept_bounded(self) -> None:
+        avatar = "https://lh3.googleusercontent.com/a/abc=s96-c"
+        user = _payload_user(_login(full_name=" Alice ", avatar=avatar))
+        assert user == {"name": "Alice", "email": "test@example.com", "avatar": avatar}
+
+    def test_long_name_is_cut_at_the_column(self) -> None:
+        assert _payload_user(_login(full_name="a" * 300))["name"] == "a" * 100
+
+    @pytest.mark.parametrize(
+        "avatar",
+        [
+            "not-a-url",
+            "/relative.png",
+            "data:image/png;base64,AAAA",
+            "javascript:alert(1)",
+            "https://example.com/" + "a" * 300,
+        ],
+    )
+    def test_unacceptable_avatar_is_null_never_truncated(self, avatar: str) -> None:
+        assert _payload_user(_login(avatar=avatar))["avatar"] is None
+
+    def test_http_avatar_only_on_a_local_issuer(self) -> None:
+        url = "http://localhost:8000/a.png"
+        with patch("auth_user_service.routes.google_auth._ALLOW_HTTP_AVATAR", False):
+            assert _payload_user(_login(avatar=url))["avatar"] is None
+        with patch("auth_user_service.routes.google_auth._ALLOW_HTTP_AVATAR", True):
+            assert _payload_user(_login(avatar=url))["avatar"] == url
+
+    def test_email_is_normalized(self) -> None:
+        assert _payload_user(_login(email=" Test@Example.COM "))["email"] == (
+            "test@example.com"
         )
-        payload = json.loads(payload_json)
-        assert payload["user"]["avatar"] == ""
+
+    @pytest.mark.parametrize("email", [None, ""])
+    def test_missing_email_fails_before_a_code_is_built(
+        self, email: str | None
+    ) -> None:
+        with pytest.raises(ValueError, match="email"):
+            _payload_user(_login(email=email))
 
 
 # ---------------------------------------------------------------------------

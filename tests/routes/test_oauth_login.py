@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import uuid as _uuid
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from fastapi import HTTPException, Response
 
 from auth_user_service.core.config import settings
 from auth_user_service.routes import login as login_routes
+from auth_user_service.routes.google_auth import GoogleLogin, _build_auth_code_payload
 from auth_user_service.routes.oauth_login import (
     _AUTH_CODE_PAYLOAD_MAX,
     ExchangeRequest,
@@ -928,6 +930,56 @@ def _cookies(response: Response) -> dict[str, str]:
         for name, value in response.raw_headers
         if name == b"set-cookie"
     }
+
+
+class TestExchangeUserContract:
+    """S1FA (N131): the exchange body's ``user`` is what the client accepts."""
+
+    @staticmethod
+    def _google_payload(*, full_name: object, avatar: object) -> str:
+        _, payload = _build_auth_code_payload(
+            GoogleLogin(
+                access_token="tok-123",
+                refresh_token="refresh-123",
+                jti="jti-1",
+                full_name=full_name,  # type: ignore[arg-type]
+                email="Fresh@Example.com",
+                avatar=avatar,  # type: ignore[arg-type]
+            ),
+            access_delta=timedelta(hours=1),
+            code_challenge=_VALID_CHALLENGE,
+        )
+        return payload
+
+    @staticmethod
+    def _assert_client_acceptable(user: dict) -> None:
+        for value in user.values():
+            assert value is None or (isinstance(value, str) and value)
+        avatar = user["avatar"]
+        assert avatar is None or avatar.startswith(("https://", "http://"))
+
+    @pytest.mark.anyio
+    async def test_a_fresh_google_account_has_a_null_avatar(self) -> None:
+        body = await _exchange_with(
+            self._google_payload(full_name=None, avatar=None), Response()
+        )
+        assert body["user"]["avatar"] is None
+        assert body["user"]["name"] is None
+        assert body["user"]["email"] == "fresh@example.com"
+        self._assert_client_acceptable(body["user"])
+
+    @pytest.mark.anyio
+    async def test_an_account_with_values_keeps_them(self) -> None:
+        avatar = "https://lh3.googleusercontent.com/a/abc=s96-c"
+        body = await _exchange_with(
+            self._google_payload(full_name="Ada", avatar=avatar), Response()
+        )
+        assert body["user"] == {
+            "name": "Ada",
+            "email": "fresh@example.com",
+            "avatar": avatar,
+        }
+        self._assert_client_acceptable(body["user"])
 
 
 class TestExchangeSetsGoogleCookies:
