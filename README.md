@@ -905,11 +905,12 @@ account. There is no implicit linking between Google and password identities:
   (`account_changed`, `inactive`, `blocked`). That locked section runs off the event loop.
 
 The callback's redirect carries only the one-time code, in the URL fragment, and sets **no**
-cookie. `POST /google-api/exchange/` checks the PKCE verifier, then sets the `access_token` and
-`refresh_token` cookies on its own response (`HttpOnly`, `SameSite=Lax`, `Secure` outside
-`local`), so the client orders them with its other cookie-changing requests. The exchange's JSON
-body is unchanged: it never carries the refresh token or the `code_challenge`. A client stores the
-cookies only when it sends the exchange with credentials (`credentials: "include"`).
+cookie. `POST /google-api/exchange/` checks the PKCE verifier, then sets the `refresh_token`
+cookie on its own response, with the password login's attributes (`HttpOnly`, `SameSite=Strict`,
+`Secure` outside `local`), so the client orders it with its other cookie-changing requests. The
+access token travels in the JSON body only, as for a password login; no access-token cookie is
+set. The body never carries the refresh token or the `code_challenge`. A client stores the cookie
+only when it sends the exchange with credentials (`credentials: "include"`).
 
 Every refusal carries the same detail (`Google sign-in could not be completed for this account.`),
 so the response does not reveal which rule fired. The callback is a top-level navigation from

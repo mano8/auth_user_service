@@ -9,6 +9,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import HTTPException, Response
 
+from auth_user_service.core.config import settings
+from auth_user_service.routes import login as login_routes
 from auth_user_service.routes.oauth_login import (
     _AUTH_CODE_PAYLOAD_MAX,
     ExchangeRequest,
@@ -930,7 +932,9 @@ def _cookies(response: Response) -> dict[str, str]:
 
 class TestExchangeSetsGoogleCookies:
     @pytest.mark.anyio
-    async def test_sets_both_cookies_and_strips_the_refresh_token(self) -> None:
+    async def test_sets_the_refresh_cookie_and_strips_it_from_the_body(
+        self,
+    ) -> None:
         response = Response()
         body = await _exchange_with(_payload_with_refresh(), response)
 
@@ -938,17 +942,35 @@ class TestExchangeSetsGoogleCookies:
         assert "code_challenge" not in body
         assert body["access_token"] == "tok-123"
         cookies = _cookies(response)
-        assert set(cookies) == {"access_token", "refresh_token"}
-        assert cookies["refresh_token"].startswith("refresh_token=refresh-123;")
-        assert cookies["access_token"].startswith("access_token=tok-123;")
-        for header in cookies.values():
-            # The attributes the callback used to set.
-            assert "HttpOnly" in header
-            assert "SameSite=lax" in header
-            assert "Max-Age=" in header
+        # The access token travels in the body only, as for a password login.
+        assert set(cookies) == {"refresh_token"}
+        header = cookies["refresh_token"]
+        assert header.startswith("refresh_token=refresh-123;")
+        # The password login's attributes (S1G, N128).
+        assert "HttpOnly" in header
+        assert "SameSite=strict" in header
+        assert "Max-Age=" in header
 
     @pytest.mark.anyio
-    async def test_a_payload_from_an_earlier_version_sets_only_the_access_cookie(
+    async def test_the_refresh_cookie_matches_the_password_login(self) -> None:
+        """Both login paths set one cookie with the same attributes."""
+        response = Response()
+        await _exchange_with(_payload_with_refresh(), response)
+        google = _cookies(response)["refresh_token"].split(";", 1)[1]
+
+        password = Response()
+        password.set_cookie(
+            key="refresh_token",
+            value="refresh-123",
+            httponly=True,
+            secure=login_routes._SECURE_COOKIE,
+            samesite="strict",
+            max_age=settings.REFRESH_TOKEN_COOKIE_EXPIRE_SECONDS,
+        )
+        assert google == _cookies(password)["refresh_token"].split(";", 1)[1]
+
+    @pytest.mark.anyio
+    async def test_a_payload_from_an_earlier_version_sets_no_cookie(
         self,
     ) -> None:
         """A code stored before the upgrade has no refresh token to set."""
@@ -956,14 +978,14 @@ class TestExchangeSetsGoogleCookies:
         body = await _exchange_with(_valid_exchange_payload(), response)
 
         assert body["access_token"] == "tok-123"
-        assert set(_cookies(response)) == {"access_token"}
+        assert _cookies(response) == {}
 
     @pytest.mark.anyio
     async def test_a_non_string_token_is_never_set(self) -> None:
         response = Response()
         await _exchange_with(_payload_with_refresh(refresh=123), response)
 
-        assert set(_cookies(response)) == {"access_token"}
+        assert _cookies(response) == {}
 
     @pytest.mark.anyio
     async def test_a_refused_exchange_sets_no_cookie(self) -> None:
@@ -975,10 +997,9 @@ class TestExchangeSetsGoogleCookies:
         assert _cookies(response) == {}
 
     @pytest.mark.anyio
-    async def test_a_missing_access_token_sets_no_access_cookie(self) -> None:
+    async def test_never_sets_an_access_token_cookie(self) -> None:
         payload = json.loads(_payload_with_refresh())
-        payload["access_token"] = None
         response = Response()
         await _exchange_with(json.dumps(payload), response)
 
-        assert set(_cookies(response)) == {"refresh_token"}
+        assert "access_token" not in _cookies(response)

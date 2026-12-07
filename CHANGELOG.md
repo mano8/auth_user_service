@@ -31,7 +31,10 @@ revoke API keys, key creation is serialized with them, and the fleet-wide
 remediation reaches every account (`S1E`, findings `N71`, `N78`, `N79`).
 Every session writer is serialized on the account's row lock, and Google
 sign-in sets its cookies when the code is exchanged rather than on the callback
-redirect (`S1F`, findings `N97`, `N98`). No
+redirect (`S1F`, findings `N97`, `N98`). The API-key purge joins the sensitive
+routes, every maintained stack trusts only its own proxy, the env templates
+document every setting, and Google's refresh cookie matches the password
+login's (`S1G`, findings `N125`–`N128`). No
 route is added and `CONTRACT_VERSION` stays
 `"2.0"`. `PATCH /profile/update/me/` gains one optional request field,
 `current_password`. One table, `auth_identity_block`, and one nullable column,
@@ -222,8 +225,14 @@ so they can be applied ahead of the rollout.
   previous session still in flight in another tab could overwrite the new
   cookie. The redirect now sets no cookie. The one-time code's payload (Redis,
   single use, 60 s) carries the refresh token as well, and `POST
-  /google-api/exchange/` sets both cookies on its own response, with the same
-  attributes as before.
+  /google-api/exchange/` sets the refresh cookie on its own response.
+- **Google sign-in's refresh cookie matches the password login's** (`N128`).
+  The Google path set `refresh_token` with `SameSite=Lax`, where the password
+  login and refresh use `Strict`, and also set an `access_token` cookie that no
+  route reads, against the rule that an access token is never stored in a
+  cookie. The exchange now sets only `refresh_token`, with `HttpOnly`,
+  `SameSite=Strict`, `Secure` outside `local`, and the same `Max-Age`; the
+  access token stays in the response body.
 - **Re-authentication is throttled** (`N26`). `PATCH /profile/update/me/`
   (email change) and `PATCH /profile/me/password/` ran the `current_password`
   check unthrottled, so a stolen session could guess the password at hash
@@ -286,13 +295,16 @@ so they can be applied ahead of the rollout.
 
 ### Changed
 
-- **Behavior change: Google sign-in cookies arrive on the exchange.** The
+- **Behavior change: Google sign-in's cookie arrives on the exchange.** The
   `oauth-callback` redirect no longer sets `access_token` or `refresh_token`;
-  `POST /google-api/exchange/` sets both. Its JSON body is unchanged: the
-  refresh token is stripped from it, as the `code_challenge` already was. A
-  client stores the cookies only when it sends the exchange with credentials,
-  as the published `astro-auth-m8` client does (`credentials: "include"`). A
-  client that never called the exchange got no tokens before either.
+  `POST /google-api/exchange/` sets `refresh_token` (`SameSite=Strict`, like
+  the password login) and no `access_token` cookie: the access token is in
+  the JSON body, as before. The body is otherwise unchanged: the refresh
+  token is stripped from it, as the `code_challenge` already was. A client
+  stores the cookie only when it sends the exchange with credentials, as the
+  published `astro-auth-m8` client does (`credentials: "include"`). A client
+  that never called the exchange got no tokens before either. No shipped
+  client or service reads an `access_token` cookie.
 - **Behavior change: integrations must create new API keys after their owner
   changes the password or the email**, or an administrator does it for them.
   Revoked keys are not restored.

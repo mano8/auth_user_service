@@ -47,6 +47,7 @@ from auth_user_service.db_models.sessions import ClientSession
 from auth_user_service.db_models.users import User, UserCreate, UserUpdate
 from auth_user_service.routes.security import _locked_superuser_role
 from auth_user_service.services.actor_lock import ActorNotAuthorized, lock_fresh_actor
+from auth_user_service.services.api_keys import purge_dead_api_keys
 from auth_user_service.services.audit import RetentionWindow, purge_expired_audit_rows
 from auth_user_service.services.auth import AuthController
 from auth_user_service.services.freshness import (
@@ -287,6 +288,17 @@ def _purge(session: Session, scene: Scene) -> None:
     )
 
 
+def _purge_keys(session: Session, scene: Scene) -> None:
+    """The API-key retention purge, as its route runs it (S1G, N125)."""
+    purge_dead_api_keys(
+        session,
+        window=_FLOOR_WINDOW,
+        actor_user_id=scene.actor.user_id,
+        actor_role=RoleType.SUPERADMIN,
+        authorize=_locked_superuser_role(scene.actor),
+    )
+
+
 def _created(engine: sa.Engine, scene: Scene) -> bool:
     with Session(engine) as check:
         return (
@@ -312,6 +324,16 @@ def _purged(engine: sa.Engine, scene: Scene) -> bool:
         return bool(maintenance)
 
 
+def _keys_purged(engine: sa.Engine, scene: Scene) -> bool:
+    with Session(engine) as check:
+        maintenance = check.exec(
+            select(PrivilegedActionAudit)
+            .where(col(PrivilegedActionAudit.table_name) == ApiKey.__tablename__)
+            .where(col(PrivilegedActionAudit.row_pk).startswith("retention_purge:"))
+        ).all()
+        return bool(maintenance)
+
+
 #: name → (mutation, "did it take effect?")
 MUTATIONS: dict[
     str,
@@ -320,6 +342,7 @@ MUTATIONS: dict[
     "create-superadmin": (_create_superadmin, _created),
     "promote-user": (_promote, _promoted),
     "audit-purge": (_purge, _purged),
+    "api-key-purge": (_purge_keys, _keys_purged),
 }
 
 
