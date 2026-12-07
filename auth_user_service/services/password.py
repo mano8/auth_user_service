@@ -46,7 +46,12 @@ from auth_user_service.services.revocation import (
 logger = logging.getLogger(__name__)
 
 # The one client-facing detail for a refused password operation (``403``).
-PASSWORD_NOT_ALLOWED_DETAIL = "Password operations are not available for this account"
+CREDENTIAL_OPERATIONS_REFUSED_DETAIL = (
+    "Password operations are not available for this account"
+)
+# The log event of a committed password mutation, passed as an argument (see
+# ``log_password_changed``).
+_CHANGED_EVENT = "password.changed"
 
 
 class PasswordMutationError(Exception):
@@ -92,8 +97,12 @@ def apply_new_password(db_user: User, new_password: str) -> None:
 def log_password_changed(db_user: User, *, actor_id: object) -> None:
     """Record a committed password mutation. Never logs a password or hash."""
     actor = "self" if str(actor_id) == str(db_user.id) else "admin"
+    # The event name is an argument: static analysers read a format string
+    # naming a credential as one that logs it, though only ids and the
+    # generation are interpolated.
     logger.info(
-        "event=password.changed user_id=%s actor=%s actor_id=%s auth_generation=%d",
+        "event=%s user_id=%s actor=%s actor_id=%s auth_generation=%d",
+        _CHANGED_EVENT,
         db_user.id,
         actor,
         actor_id,

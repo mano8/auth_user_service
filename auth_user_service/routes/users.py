@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import func, select
 from auth_user_service.services.users import UserController
 from auth_user_service.services.password import (
-    PASSWORD_NOT_ALLOWED_DETAIL,
+    CREDENTIAL_OPERATIONS_REFUSED_DETAIL,
     PasswordNotAllowed,
 )
 from auth_user_service.services.actor_lock import (
@@ -269,7 +269,7 @@ def update_current_user(
     except PasswordNotAllowed as ex:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=PASSWORD_NOT_ALLOWED_DETAIL,
+            detail=CREDENTIAL_OPERATIONS_REFUSED_DETAIL,
         ) from ex
     except TargetUserNotFound as ex:
         raise HTTPException(

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import secrets
-from typing import Optional
+from typing import Final, Optional
 from urllib.parse import quote_plus
 
 from sqlmodel import Session, col, select
@@ -98,6 +98,45 @@ class VerifiedPassword:
             hashed_password=user.hashed_password,
             auth_generation=user.auth_generation,
         )
+
+
+_SIGN_BLOCKED_EVENT: Final = "token.sign.blocked"
+
+
+def _refuse_inconsistent_signing_claims(user: User) -> None:
+    """Fail closed (500) on a persisted role/is_superuser pair that disagrees.
+
+    ``create_auth_tokens`` is the single signing chokepoint for login and
+    refresh, so an inconsistent row that somehow survived a write is caught
+    here and never signed. Only the bounded reason code, the user id and a
+    timestamp are logged; no claim value or signing material is.
+    """
+    try:
+        validate_privilege_claims(role=user.role, is_superuser=user.is_superuser)
+    except InconsistentPrivilegeClaimsError as ex:
+        _logger.critical(
+            "event=%s reason=%s user_id=%s ts=%s",
+            _SIGN_BLOCKED_EVENT,
+            str(ex),
+            str(user.id),
+            datetime.now(timezone.utc).isoformat(),
+        )
+        raise HTTPException(status_code=500, detail="Could not issue token.") from ex
+
+
+def _access_claims_of(user: User) -> TokenAccessData:
+    """The access token's identity claims, read from the persisted *user* row."""
+    return TokenAccessData(
+        sub=str(user.id),
+        full_name=user.full_name,
+        email=user.email,
+        avatar=user.avatar,
+        is_active=user.is_active,
+        email_verified=user.email_verified,
+        is_superuser=user.is_superuser,
+        role=user.role,
+        tenant_id=str(user.tenant_id) if user.tenant_id else None,
+    )
 
 
 class AuthController:
@@ -335,49 +374,14 @@ class AuthController:
             str: The JWT refresh token.
             str: The JWT JTI key.
         """
-        # Validate the persisted role/is_superuser pair before signing. This is
-        # the single signing chokepoint for both login and refresh, so an
-        # inconsistent row that somehow survived a write is caught here and the
-        # service fails closed — it never signs an inconsistent access token.
-        # Only the bounded reason code is logged; raw claim values never are.
-        try:
-            validate_privilege_claims(role=user.role, is_superuser=user.is_superuser)
-        except InconsistentPrivilegeClaimsError as ex:
-            # Codacy/Opengrep reads the logfmt template itself as a hardcoded
-            # secret because it contains the word "token" (false positive, must
-            # be dismissed in the Codacy UI — inline `nosemgrep` is not honored).
-            # It is a format string: the only interpolated values are the bounded
-            # reason code, the user id, and a timestamp. No claim value or
-            # signing material is logged.
-            _logger.critical(
-                "event=token.sign.blocked "  # nosec B106
-                "reason=%s user_id=%s ts=%s",  # nosec B106
-                str(ex),
-                str(user.id),
-                datetime.now(timezone.utc).isoformat(),
-            )
-            raise HTTPException(
-                status_code=500,
-                detail="Could not issue token.",
-            ) from ex
-
+        _refuse_inconsistent_signing_claims(user)
         access_token_expires, refresh_token_expires = AuthController.get_tokens_expire()
         algo = settings.ACCESS_TOKEN_ALGORITHM
         access_signing_secret = _resolve_access_secret(algo)
         session_claims = SessionClaims(gen=user.auth_generation, sid=session_family)
 
         access_token, jti = SecurityHelper.create_access_token(
-            data=TokenAccessData(
-                sub=str(user.id),
-                full_name=user.full_name,
-                email=user.email,
-                avatar=user.avatar,
-                is_active=user.is_active,
-                email_verified=user.email_verified,
-                is_superuser=user.is_superuser,
-                role=user.role,
-                tenant_id=str(user.tenant_id) if user.tenant_id else None,
-            ),
+            data=_access_claims_of(user),
             expires_delta=access_token_expires,
             secrets=access_signing_secret,
             issuer=settings.TOKEN_ISSUER or None,

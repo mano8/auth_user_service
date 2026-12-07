@@ -86,6 +86,24 @@ def _authorize_email_change(
     reauth.succeeded()
 
 
+def _check_email_change(
+    session: Session, db_user: User, user_in: UserUpdateMe, reauth: ReauthGate
+) -> bool:
+    """Whether *user_in* changes the email; if so, authorize it or raise.
+
+    A change needs the re-authenticated current password and an address no
+    other account holds.
+    """
+    new_email = user_in.email
+    if new_email is None or new_email == db_user.email:
+        return False
+    _authorize_email_change(db_user, user_in.current_password, reauth)
+    holder = UserController.get_user_by_email(session=session, email=new_email)
+    if holder is not None and holder.id != db_user.id:
+        raise EmailAlreadyInUse("email_in_use")
+    return True
+
+
 class ProfileController:
     """Self-service profile mutations."""
 
@@ -114,14 +132,7 @@ class ProfileController:
             for field, value in user_in.model_dump(exclude_unset=True).items()
             if field in SELF_SERVICE_FIELDS and not (field == "email" and value is None)
         }
-        new_email = user_in.email
-        email_changed = False
-        if new_email is not None and new_email != db_user.email:
-            email_changed = True
-            _authorize_email_change(db_user, user_in.current_password, reauth)
-            holder = UserController.get_user_by_email(session=session, email=new_email)
-            if holder is not None and holder.id != db_user.id:
-                raise EmailAlreadyInUse("email_in_use")
+        email_changed = _check_email_change(session, db_user, user_in, reauth)
 
         for field, value in user_data.items():
             setattr(db_user, field, value)

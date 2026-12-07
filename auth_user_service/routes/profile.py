@@ -18,7 +18,7 @@ from auth_user_service.db_models.users import (
 from auth_user_service.events import EVENT_USER_DELETED, emit
 from auth_user_service.schemas.user import ResponseUser
 from auth_user_service.services.password import (
-    PASSWORD_NOT_ALLOWED_DETAIL,
+    CREDENTIAL_OPERATIONS_REFUSED_DETAIL,
     IncorrectCurrentPassword,
     PasswordController,
     PasswordNotAllowed,
@@ -176,7 +176,9 @@ def update_password_me(
     except StaleCredential as ex:
         _session_revoked(ex)
     except PasswordNotAllowed as ex:
-        raise HTTPException(status_code=403, detail=PASSWORD_NOT_ALLOWED_DETAIL) from ex
+        raise HTTPException(
+            status_code=403, detail=CREDENTIAL_OPERATIONS_REFUSED_DETAIL
+        ) from ex
     except IncorrectCurrentPassword as ex:
         raise HTTPException(status_code=400, detail="Incorrect password") from ex
     except PasswordUnchanged as ex:

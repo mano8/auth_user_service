@@ -90,6 +90,26 @@ class ConsumerCredentialConfig(BaseModel):
         return tuple(item.get_secret_value() for item in self.secret)
 
 
+def _check_google_redirect_uri_shape(uri: str, environment: str) -> None:
+    """Refuse a Google callback URI Google Console would not register (S1, S1A).
+
+    It must be an absolute ``http(s)`` URL with a host and no fragment, and
+    ``https`` outside ``ENVIRONMENT=local``: Google sends the authorization
+    code to it.
+    """
+    parsed = urlsplit(uri)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            "GOOGLE_OAUTH_REDIRECT_URI must be an absolute http(s) URL including a host"
+        )
+    if parsed.fragment:
+        raise ValueError("GOOGLE_OAUTH_REDIRECT_URI must not contain a fragment")
+    if parsed.scheme != "https" and environment != "local":
+        raise ValueError(
+            "GOOGLE_OAUTH_REDIRECT_URI must use https unless ENVIRONMENT=local"
+        )
+
+
 class Settings(ObservabilitySettingsMixin, CommonSettings):
     """Settings for the auth_user_service: adds only new fields.
 
@@ -360,18 +380,7 @@ class Settings(ObservabilitySettingsMixin, CommonSettings):
                 "registered in Google Console, e.g. "
                 "https://auth.example.com/api/v1/google-auth/oauth-callback/"
             )
-        parsed = urlsplit(uri)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(
-                "GOOGLE_OAUTH_REDIRECT_URI must be an absolute http(s) URL "
-                "including a host"
-            )
-        if parsed.fragment:
-            raise ValueError("GOOGLE_OAUTH_REDIRECT_URI must not contain a fragment")
-        if parsed.scheme != "https" and self.ENVIRONMENT != "local":
-            raise ValueError(
-                "GOOGLE_OAUTH_REDIRECT_URI must use https unless ENVIRONMENT=local"
-            )
+        _check_google_redirect_uri_shape(uri, self.ENVIRONMENT)
         return self
 
     # API key rate limiting defaults (0 = disabled for that period)

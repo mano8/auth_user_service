@@ -102,6 +102,47 @@ def _event_id(
     return f"{user_id}:{auth_generation}:{effect_type}:{digest}"
 
 
+def _blacklist_row(
+    uid: UUID, auth_generation: int, target: RevocationTarget, digest: str
+) -> RevocationOutbox:
+    """One ``blacklist`` row: blacklist the access JTI, drop its refresh entry.
+
+    The payload carries the JTI and its own expiry, so no expiry is ever lost
+    to aggregation.
+    """
+    return RevocationOutbox(
+        user_id=uid,
+        auth_generation=auth_generation,
+        effect_type=EFFECT_BLACKLIST,
+        target_digest=digest,
+        payload={
+            "jti": target.jti,
+            "expires_at": _as_aware_utc(target.expires_at).isoformat(),
+        },
+        status=STATUS_PENDING,
+    )
+
+
+def _per_jti_publish_row(
+    uid: UUID, auth_generation: int, target: RevocationTarget, digest: str
+) -> RevocationOutbox:
+    """One ``publish`` row carrying the v2 session-revoked event for one JTI."""
+    return RevocationOutbox(
+        user_id=uid,
+        auth_generation=auth_generation,
+        effect_type=EFFECT_PUBLISH,
+        target_digest=digest,
+        payload=SessionRevokedEvent(
+            user_id=str(uid),
+            jti=target.jti,
+            auth_generation=auth_generation,
+            event_id=_event_id(uid, auth_generation, EFFECT_PUBLISH, digest),
+            version=EVENT_SCHEMA_V2,
+        ).model_dump(),
+        status=STATUS_PENDING,
+    )
+
+
 class OutboxController:
     """Enqueue revocation side effects as durable, transaction-neutral rows."""
 
@@ -127,18 +168,9 @@ class OutboxController:
         rows: list[RevocationOutbox] = []
 
         for target in targets:
-            digest = _digest_jti(target.jti)
             rows.append(
-                RevocationOutbox(
-                    user_id=UUID(uid),
-                    auth_generation=auth_generation,
-                    effect_type=EFFECT_BLACKLIST,
-                    target_digest=digest,
-                    payload={
-                        "jti": target.jti,
-                        "expires_at": _as_aware_utc(target.expires_at).isoformat(),
-                    },
-                    status=STATUS_PENDING,
+                _blacklist_row(
+                    UUID(uid), auth_generation, target, _digest_jti(target.jti)
                 )
             )
 
@@ -198,37 +230,9 @@ class OutboxController:
         for target in targets:
             digest = _digest_jti(target.jti)
             if (EFFECT_BLACKLIST, digest) not in existing:
-                rows.append(
-                    RevocationOutbox(
-                        user_id=uid,
-                        auth_generation=auth_generation,
-                        effect_type=EFFECT_BLACKLIST,
-                        target_digest=digest,
-                        payload={
-                            "jti": target.jti,
-                            "expires_at": _as_aware_utc(target.expires_at).isoformat(),
-                        },
-                        status=STATUS_PENDING,
-                    )
-                )
+                rows.append(_blacklist_row(uid, auth_generation, target, digest))
             if (EFFECT_PUBLISH, digest) not in existing:
-                event_id = _event_id(uid, auth_generation, EFFECT_PUBLISH, digest)
-                rows.append(
-                    RevocationOutbox(
-                        user_id=uid,
-                        auth_generation=auth_generation,
-                        effect_type=EFFECT_PUBLISH,
-                        target_digest=digest,
-                        payload=SessionRevokedEvent(
-                            user_id=str(uid),
-                            jti=target.jti,
-                            auth_generation=auth_generation,
-                            event_id=event_id,
-                            version=EVENT_SCHEMA_V2,
-                        ).model_dump(),
-                        status=STATUS_PENDING,
-                    )
-                )
+                rows.append(_per_jti_publish_row(uid, auth_generation, target, digest))
             existing.update({(EFFECT_BLACKLIST, digest), (EFFECT_PUBLISH, digest)})
         for row in rows:
             session.add(row)

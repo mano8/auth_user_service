@@ -142,6 +142,35 @@ class JtiStatusDecision:
 _INACTIVE_JTI_STATUS: Final[JtiStatusDecision] = JtiStatusDecision(active=False)
 
 
+def _session_row_of(
+    session: Session, user_id: uuid.UUID, jti: str, *, lock: bool
+) -> Optional[ClientSession]:
+    """The subject's session row holding *jti*, with a locking read on request."""
+    statement = select(ClientSession).where(
+        col(ClientSession.user_id) == user_id,
+        col(ClientSession.jwt_jti) == jti,
+    )
+    if lock:
+        statement = statement.with_for_update()
+    return session.exec(statement).first()
+
+
+def _canonical_active_owner(
+    session: Session, user_id: uuid.UUID, owner: Optional[User]
+) -> Optional[User]:
+    """*user_id*'s row if it is active with a consistent role/flag pair, else ``None``.
+
+    A given *owner* row of that id (already locked by the caller) is reused.
+    """
+    if owner is None or owner.id != user_id:
+        owner = session.get(User, user_id)
+    if owner is None or not owner.is_active:
+        return None
+    if not privilege_claims_are_consistent(owner.role, owner.is_superuser):
+        return None
+    return owner
+
+
 class GenerationController:
     """DB-facing operations over the authorization generation and tombstones.
 
@@ -246,21 +275,12 @@ class GenerationController:
         if GenerationController.subject_is_tombstoned(session, user_id):
             return _INACTIVE_JTI_STATUS
         # 2. The subject's session row holding this JTI: missing or revoked.
-        statement = select(ClientSession).where(
-            col(ClientSession.user_id) == user_id,
-            col(ClientSession.jwt_jti) == jti,
-        )
-        if lock:
-            statement = statement.with_for_update()
-        client_session = session.exec(statement).first()
+        client_session = _session_row_of(session, user_id, jti, lock=lock)
         if client_session is None or client_session.revoked:
             return _INACTIVE_JTI_STATUS
         # 3. Owner missing, inactive, or holding a claim-inconsistent pair.
-        if owner is None or owner.id != user_id:
-            owner = session.get(User, user_id)
-        if owner is None or not owner.is_active:
-            return _INACTIVE_JTI_STATUS
-        if not privilege_claims_are_consistent(owner.role, owner.is_superuser):
+        owner = _canonical_active_owner(session, user_id, owner)
+        if owner is None:
             return _INACTIVE_JTI_STATUS
         # 4. Session generation stale relative to the owner's current generation.
         if is_session_generation_stale(

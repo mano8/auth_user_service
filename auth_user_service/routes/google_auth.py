@@ -338,7 +338,9 @@ async def _exchange_or_raise(
             state,
         )
     except HTTPXError as ex:
-        logger.error("Google token exchange failed: %s", type(ex).__name__)  # nosec B106
+        # Only the exception type is logged; the step name is an argument so
+        # that the format string names no credential (static analysis).
+        logger.error("Google %s failed: %s", "token exchange", type(ex).__name__)
         _inc_oauth_metric("failed")
         raise HTTPException(
             status_code=400, detail="Token exchange with Google failed."

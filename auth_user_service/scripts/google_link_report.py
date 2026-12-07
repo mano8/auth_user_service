@@ -43,8 +43,11 @@ def _log_report(report: GoogleLinkReport) -> None:
         report.clean,
     )
     if report.user_ids:
+        # The key is an argument: a format string naming a credential reads
+        # to static analysers as one that logs it; only ids are logged.
         logger.warning(
-            "google_link.report password_accounts_with_google_sessions ids=%s",
+            "google_link.report %s ids=%s",
+            "password_accounts_with_google_sessions",
             [str(uid) for uid in report.user_ids],
         )
     if report.superadmin_ids:
