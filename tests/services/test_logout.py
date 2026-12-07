@@ -39,6 +39,7 @@ from auth_user_service.services.logout import (
     plan_logout,
 )
 from auth_user_service.services.outbox import OutboxController
+from tests.utils.fresh import lock_owner
 
 _SOON = datetime.now(timezone.utc) + timedelta(minutes=15)
 
@@ -61,7 +62,7 @@ def _login(session: Session, user: User, family: Optional[str]) -> str:
     )
     AuthController.create_auth_session(
         session=session,
-        user=user,
+        owner=lock_owner(session, user),
         jti=jti,
         refresh_token=refresh,
         session_family=family,

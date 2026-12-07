@@ -38,6 +38,8 @@ class GoogleLoginRefusal(str, Enum):
     INACTIVE = "inactive"
     BLOCKED = "blocked"
     PROVISIONING_CONFLICT = "provisioning_conflict"
+    #: The resolved account was deleted or rebound before its row lock (S1F).
+    ACCOUNT_CHANGED = "account_changed"
 
 
 class GoogleLoginRefused(Exception):
@@ -91,6 +93,31 @@ class GoogleIdentityController:
         if not user.is_active:
             raise GoogleLoginRefused(GoogleLoginRefusal.INACTIVE, user.id)
         return user
+
+    @staticmethod
+    def confirm_locked(session: Session, locked: User, subject: str) -> None:
+        """Re-check the binding on the account's **locked** row (S1F, ``N98``).
+
+        :meth:`resolve` reads without a lock, so the account can change before
+        the callback writes its session. Under the owner's row lock the account
+        must still exist, still be the GOOGLE account bound to *subject*, be
+        active, and its identity must not be blocked. A row that is gone is
+        the caller's :attr:`GoogleLoginRefusal.ACCOUNT_CHANGED`.
+
+        Raises:
+            GoogleLoginRefused: when any of those no longer holds.
+        """
+        if (
+            locked.provider != AuthProviderType.GOOGLE
+            or locked.oauth_user_id != subject
+        ):
+            raise GoogleLoginRefused(GoogleLoginRefusal.ACCOUNT_CHANGED, locked.id)
+        if not locked.is_active:
+            raise GoogleLoginRefused(GoogleLoginRefusal.INACTIVE, locked.id)
+        if IdentityBlockController.is_blocked(
+            session, provider=AuthProviderType.GOOGLE, subject=subject
+        ):
+            raise GoogleLoginRefused(GoogleLoginRefusal.BLOCKED, locked.id)
 
     @staticmethod
     def _find_bound(session: Session, subject: str) -> Optional[User]:

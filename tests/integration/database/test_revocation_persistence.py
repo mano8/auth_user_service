@@ -52,6 +52,7 @@ from tests.integration.database._factories import (
     make_user,
     aware_utc,
 )
+from tests.utils.fresh import lock_owner
 
 pytestmark = pytest.mark.database_integration
 
@@ -214,7 +215,12 @@ def test_expired_session_purge_persists(it_session: Session) -> None:
     it_session.add(issued)
     it_session.commit()
 
-    deleted = SessionController.purge_expired_sessions(it_session, user)
+    # Under the owner's row lock like every session writer (S1F); the caller
+    # owns the commit.
+    deleted = SessionController.purge_expired_sessions(
+        it_session, lock_owner(it_session, user)
+    )
+    it_session.commit()
 
     assert deleted == 1
     assert _session_row(it_session, jti("expired")) is None

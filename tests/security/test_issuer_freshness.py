@@ -41,6 +41,7 @@ from auth_user_service.services.freshness import (
 from auth_user_service.services.password import PasswordController
 from tests.conftest import TEST_PASSWORD
 from tests.security._reauth import RecordingGate
+from tests.utils.fresh import lock_owner
 
 _NEW_PASSWORD = "Rotated!Passw0rd1"
 
@@ -54,7 +55,7 @@ def _login(session: Session, user: User) -> str:
     if not settings.is_stateless:
         AuthController.create_auth_session(
             session=session,
-            user=user,
+            owner=lock_owner(session, user),
             jti=jti,
             refresh_token=refresh,
             session_family=family,
@@ -147,8 +148,8 @@ class TestStateful:
         assert fresh.evidence().generation == sample_user.auth_generation
         assert fresh.evidence().family is not None
 
-    def test_database_down_is_503_never_accepted(self, sample_user) -> None:
-        token = _login(MagicMock(), sample_user)
+    def test_database_down_is_503_never_accepted(self, db_session, sample_user) -> None:
+        token = _login(db_session, sample_user)
         broken = MagicMock()
         broken.get.side_effect = OperationalError("SELECT 1", {}, Exception("down"))
 
@@ -209,9 +210,9 @@ class TestHybrid:
         assert _status(lambda: _fresh(db_session, token)) == 401
 
     def test_sensitive_route_answers_503_when_the_database_is_down(
-        self, sample_user
+        self, db_session, sample_user
     ) -> None:
-        token = _login(MagicMock(), sample_user)
+        token = _login(db_session, sample_user)
         broken = MagicMock()
         broken.get.side_effect = OperationalError("SELECT 1", {}, Exception("down"))
         current = get_current_user(token=token, session=broken)

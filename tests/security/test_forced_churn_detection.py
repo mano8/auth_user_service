@@ -59,9 +59,8 @@ class TestForcedChurnDetection:
             patch("auth_user_service.routes.login.RefreshRateLimiter") as mock_rl_cls,
             patch("auth_user_service.routes.login.RedisRefreshStore") as mock_store_cls,
             patch(
-                "auth_user_service.routes.login.AuthController."
-                "reload_persisted_user_for_signing",
-                return_value=mock_user,
+                "auth_user_service.routes.login.AuthController.lock_owner_for_signing",
+                return_value=MagicMock(user=mock_user),
             ),
             patch(
                 "auth_user_service.routes.login.AuthController."

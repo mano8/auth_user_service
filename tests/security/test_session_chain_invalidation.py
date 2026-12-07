@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 
 from auth_user_service.services.client_sessions import SessionController
+from tests.utils.fresh import lock_owner
 
 
 def _make_db_session(jti: str, expires_in_seconds: int = 3600) -> MagicMock:
@@ -129,7 +130,7 @@ class TestRevokeAllUserSessionsDatabase:
         # create_client_session upserts (one row per user) so one call suffices.
         AuthController.create_auth_session(
             session=db_session,
-            user=sample_user,
+            owner=lock_owner(db_session, sample_user),
             jti="a" * 16,
             refresh_token="x" * 64,
         )

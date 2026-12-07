@@ -79,6 +79,7 @@ from tests.integration.database.test_revocation_persistence import (
     run_ddl,
 )
 from tests.security._reauth import RecordingGate
+from tests.utils.fresh import lock_owner
 
 pytestmark = pytest.mark.database_integration
 
@@ -548,7 +549,7 @@ def _login(session: Session, user: User, family: str) -> tuple[str, str]:
     )
     AuthController.create_auth_session(
         session=session,
-        user=user,
+        owner=lock_owner(session, user),
         jti=jti,
         refresh_token=refresh,
         session_family=family,
@@ -583,10 +584,11 @@ class TestSessionFamily:
                 """The refresh route's database steps, in its order."""
                 with Session(clean_database) as session:
                     try:
-                        owner = AuthController.reload_persisted_user_for_signing(
+                        locked = AuthController.lock_owner_for_signing(
                             session=session, user_id=user_id
                         )
-                        assert owner is not None
+                        assert locked is not None
+                        owner = locked.user
                         if not AuthController.refresh_lineage_is_current(
                             session=session, user=owner, session_jti=old_jti
                         ):

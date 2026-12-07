@@ -240,6 +240,10 @@ async def test_successful_oauth_registers_refresh_jti_in_allowlist():
             return_value=mock_user,
         ),
         patch(
+            "auth_user_service.routes.google_auth._lock_google_owner",
+            return_value=MagicMock(user=mock_user),
+        ),
+        patch(
             "auth_user_service.routes.google_auth.AuthController.create_auth_tokens",
             return_value=("access-tok", "refresh-tok", "test-jti-oauth"),
         ),
@@ -307,6 +311,10 @@ async def test_stateless_mode_skips_allowlist_registration():
             return_value=mock_user,
         ),
         patch(
+            "auth_user_service.routes.google_auth._lock_google_owner",
+            return_value=MagicMock(user=mock_user),
+        ),
+        patch(
             "auth_user_service.routes.google_auth.AuthController.create_auth_tokens",
             return_value=("access-tok", "refresh-tok", "jti-stateless"),
         ),
@@ -337,3 +345,5 @@ async def test_stateless_mode_skips_allowlist_registration():
         )
 
     mock_refresh_store.register.assert_not_called()
+    # The login itself completed: its one-time code was stored.
+    mock_auth_code_store.store.assert_called_once()

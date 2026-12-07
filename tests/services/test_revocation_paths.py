@@ -47,7 +47,7 @@ from auth_user_service.services.role_admin import (
     delete_user_account,
 )
 from auth_user_service.services.security_preflight import SecurityRepairController
-from tests.utils.fresh import login_session
+from tests.utils.fresh import lock_owner, login_session
 
 
 @pytest.fixture
@@ -88,7 +88,7 @@ def _issue_session(db_session, user, jti: str | None = None) -> ClientSession:
     """Issue a session through the real issuance path (stamps the generation)."""
     return SessionController.create_client_session(
         session=db_session,
-        current_user=user,
+        owner=lock_owner(db_session, user),
         session_data=_session_create(jti),
     )
 

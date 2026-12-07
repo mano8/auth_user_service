@@ -19,6 +19,7 @@ from auth_sdk_m8.schemas.base import AuthProviderType, RoleType
 from auth_user_service.core.deps import FreshUser
 from auth_user_service.db_models.sessions import ClientSession
 from auth_user_service.db_models.users import User
+from auth_user_service.services.actor_lock import LockedOwner, lock_session_owner
 from auth_user_service.services.freshness import TokenEvidence
 
 
@@ -97,3 +98,16 @@ def clear_other_superadmins(session: Session, keep_id: uuid.UUID) -> None:
         )
     )
     session.flush()
+
+
+def lock_owner(session: Session, user: User) -> LockedOwner:
+    """Lock *user*'s row in *session*'s transaction, as every session writer must.
+
+    ``create_client_session`` refuses an owner that was not locked in the
+    current transaction (S1F); a test that writes a session row through it
+    takes the lock here first.
+    """
+    owner = lock_session_owner(session, user.id)
+    if owner is None:
+        raise AssertionError(f"no user row for {user.id}")
+    return owner

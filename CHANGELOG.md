@@ -28,7 +28,10 @@ issuer in every token mode, privileged changes are authorized from the stored
 account, and logout ends its own session family (`S1D`, findings `N69`,
 `N70`, `N89`, `N91`, `N100`). Credential changes and the remediation now
 revoke API keys, key creation is serialized with them, and the fleet-wide
-remediation reaches every account (`S1E`, findings `N71`, `N78`, `N79`). No
+remediation reaches every account (`S1E`, findings `N71`, `N78`, `N79`).
+Every session writer is serialized on the account's row lock, and Google
+sign-in sets its cookies when the code is exchanged rather than on the callback
+redirect (`S1F`, findings `N97`, `N98`). No
 route is added and `CONTRACT_VERSION` stays
 `"2.0"`. `PATCH /profile/update/me/` gains one optional request field,
 `current_password`. One table, `auth_identity_block`, and one nullable column,
@@ -194,6 +197,33 @@ so they can be applied ahead of the rollout.
   only accounts holding a session row, so it missed `stateless` token holders,
   signed-out accounts, and accounts that only use API keys. `--scope
   all-sessions` now bumps every account.
+- **Logins are serialized with refresh, logout, and every revocation**
+  (`N98`). An account keeps one session row. Refresh locked the account's row
+  before rotating it, but password login and the Google callback wrote it with
+  no lock. So a refresh could validate session A, a newer login commit
+  session B, and the refresh then overwrite B with A's rotation. A password
+  login also verified against a hash it had read before any lock, so it could
+  commit a session after a concurrent password change. Every writer of the
+  session row now locks the account's row first: password login, the Google
+  callback, refresh, logout, the credential and role events, remediation,
+  deletion, expired-session cleanup, and the administrator's and the Google
+  token session routes. The live row is always the later writer's. The
+  password check still runs before the lock, so login timing is unchanged.
+  Under the lock the login proceeds only if the account is still active, still
+  a password account, and still holds the checked hash at the same
+  `auth_generation`. Otherwise it gets the wrong-password answer (`400`, the
+  same detail), and the login rate-limit counter is not reset. The Google
+  callback re-checks its binding under the lock as well (refusal reason
+  `account_changed` when the account was deleted or rebound since it was
+  resolved), and runs that section off the event loop.
+- **Google sign-in sets its cookies when the code is exchanged** (`N97`). The
+  callback set the `access_token` and `refresh_token` cookies on its top-level
+  redirect, outside any ordering a client can apply, so a refresh of the
+  previous session still in flight in another tab could overwrite the new
+  cookie. The redirect now sets no cookie. The one-time code's payload (Redis,
+  single use, 60 s) carries the refresh token as well, and `POST
+  /google-api/exchange/` sets both cookies on its own response, with the same
+  attributes as before.
 - **Re-authentication is throttled** (`N26`). `PATCH /profile/update/me/`
   (email change) and `PATCH /profile/me/password/` ran the `current_password`
   check unthrottled, so a stolen session could guess the password at hash
@@ -243,6 +273,13 @@ so they can be applied ahead of the rollout.
 
 ### Changed
 
+- **Behavior change: Google sign-in cookies arrive on the exchange.** The
+  `oauth-callback` redirect no longer sets `access_token` or `refresh_token`;
+  `POST /google-api/exchange/` sets both. Its JSON body is unchanged: the
+  refresh token is stripped from it, as the `code_challenge` already was. A
+  client stores the cookies only when it sends the exchange with credentials,
+  as the published `astro-auth-m8` client does (`credentials: "include"`). A
+  client that never called the exchange got no tokens before either.
 - **Behavior change: integrations must create new API keys after their owner
   changes the password or the email**, or an administrator does it for them.
   Revoked keys are not restored.
@@ -324,7 +361,8 @@ so they can be applied ahead of the rollout.
   (`event=google_login.refused reason=… user_id=…`, never the email or `sub`)
   and to `oauth_attempts_total{provider="google", result="refused_<reason>"}`.
   The reasons are `email_unverified`, `subject_missing`, `email_in_use`,
-  `subject_mismatch`, `inactive`, `blocked`, and `provisioning_conflict`.
+  `subject_mismatch`, `inactive`, `blocked`, `provisioning_conflict`, and
+  `account_changed`.
 - A new Google account's email is normalized before the collision lookup and
   stored normalized. Its `email_verified` is always `true`, because only a
   verified Google email gets this far.

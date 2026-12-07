@@ -503,9 +503,112 @@ async def test_bound_google_exchange_issues_a_google_session(
 
     assert response.status_code == 307
     assert "#auth_code=" in response.headers["location"]
+    # S1F (N97): the tokens reach the browser only through the exchange.
+    assert "set-cookie" not in response.headers
     session_store.return_value.delete.assert_called_once_with("state-1")
     [client_session] = _sessions_of(db_session, google_user.id)
     assert client_session.provider == AuthProviderType.GOOGLE
+
+
+# ── S1F: the binding is re-checked under the owner's row lock (N98) ──────────
+
+
+def test_confirm_locked_accepts_the_bound_active_account(
+    db_session, google_user
+) -> None:
+    GoogleIdentityController.confirm_locked(
+        db_session, google_user, google_user.oauth_user_id
+    )
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        pytest.param("rebound", GoogleLoginRefusal.ACCOUNT_CHANGED, id="rebound"),
+        pytest.param("password", GoogleLoginRefusal.ACCOUNT_CHANGED, id="provider"),
+        pytest.param("inactive", GoogleLoginRefusal.INACTIVE, id="inactive"),
+        pytest.param("blocked", GoogleLoginRefusal.BLOCKED, id="blocked"),
+    ],
+)
+def test_confirm_locked_refuses_an_account_changed_since_the_resolution(
+    db_session, google_user, change, reason
+) -> None:
+    subject = google_user.oauth_user_id
+    if change == "rebound":
+        google_user.oauth_user_id = "another-sub"
+    elif change == "password":
+        google_user.provider = AuthProviderType.PASSWORD
+    elif change == "inactive":
+        google_user.is_active = False
+    else:
+        IdentityBlockController.block(
+            db_session,
+            provider=AuthProviderType.GOOGLE,
+            subject=subject,
+            user_id=google_user.id,
+        )
+    db_session.add(google_user)
+    db_session.commit()
+
+    with pytest.raises(GoogleLoginRefused) as exc:
+        GoogleIdentityController.confirm_locked(db_session, google_user, subject)
+    assert exc.value.reason is reason
+    assert exc.value.user_id == google_user.id
+
+
+@pytest.mark.anyio
+async def test_a_deactivation_before_the_lock_mints_no_token_or_session(
+    db_session, google_user, metrics
+) -> None:
+    """Resolved while active, deactivated before the lock: refused under it."""
+    from auth_user_service.services.actor_lock import lock_session_owner
+
+    def deactivate_then_lock(session, user_id, **kwargs):
+        row = session.get(User, user_id)
+        row.is_active = False
+        session.add(row)
+        session.commit()
+        return lock_session_owner(session, user_id, **kwargs)
+
+    with (
+        patch(f"{_ROUTE}.lock_session_owner", side_effect=deactivate_then_lock),
+        patch(f"{_ROUTE}.AuthController.create_auth_tokens") as mint,
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await _exchange(
+                db_session,
+                _token(email=google_user.email, sub=google_user.oauth_user_id),
+            )
+    _assert_generic_refusal(exc.value)
+    assert _refusal_label(metrics) == "refused_inactive"
+    mint.assert_not_called()
+    assert _sessions_of(db_session, google_user.id) == []
+
+
+@pytest.mark.anyio
+async def test_a_deletion_before_the_lock_mints_no_token_or_session(
+    db_session, google_user, metrics
+) -> None:
+    """Resolved, then deleted before the lock: the row is gone, so refused."""
+    from auth_user_service.services.actor_lock import lock_session_owner
+
+    def delete_then_lock(session, user_id, **kwargs):
+        session.delete(session.get(User, user_id))
+        session.commit()
+        return lock_session_owner(session, user_id, **kwargs)
+
+    with (
+        patch(f"{_ROUTE}.lock_session_owner", side_effect=delete_then_lock),
+        patch(f"{_ROUTE}.AuthController.create_auth_tokens") as mint,
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await _exchange(
+                db_session,
+                _token(email=google_user.email, sub=google_user.oauth_user_id),
+            )
+    _assert_generic_refusal(exc.value)
+    assert _refusal_label(metrics) == "refused_account_changed"
+    mint.assert_not_called()
 
 
 # ── HTTP surface: the refusal is a real 400, not a 500 ───────────────────────

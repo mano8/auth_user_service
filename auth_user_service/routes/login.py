@@ -8,7 +8,7 @@ persisting session metadata, and managing token revocation via Redis.
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, NoReturn, Optional
 
 from redis import Redis
 
@@ -43,7 +43,7 @@ from auth_user_service.core.session_claims import (
     read_session_claims,
 )
 from auth_user_service.db_models.users import UserPublic
-from auth_user_service.services.auth import AuthController
+from auth_user_service.services.auth import AuthController, VerifiedPassword
 from auth_user_service.services.client_sessions import SessionController
 from auth_user_service.services.logout import (
     LogoutController,
@@ -183,6 +183,17 @@ def _check_refresh_allowlist(
         raise HTTPException(status_code=401, detail="Token revoked or reused")
 
 
+def _refuse_login(reason: str, ip: str, _m: Any) -> NoReturn:
+    """The one answer for every refused password login: counted, logged, 400."""
+    if _m and _m.login_attempts_total:
+        _m.login_attempts_total.labels(result=reason).inc()
+    logger.warning("event=login.failure reason=%s ip=%s ts=%s", reason, ip, _now_iso())
+    raise HTTPException(
+        status_code=400,
+        detail="Invalid credentials or inactive user",
+    )
+
+
 @router.post("/access-token", response_model=Token)
 def login_access_token(
     request: Request,
@@ -206,18 +217,39 @@ def login_access_token(
         email=email,
         password=form_data.password,
     )
-
     if not user or not user.is_active:
-        reason = "inactive_user" if user else "wrong_credentials"
-        if _m and _m.login_attempts_total:
-            _m.login_attempts_total.labels(result=reason).inc()
-        logger.warning(
-            "event=login.failure reason=%s ip=%s ts=%s", reason, ip, _now_iso()
+        _refuse_login("inactive_user" if user else "wrong_credentials", ip, _m)
+
+    # Serialized with every other session writer (S1F, N98): the hash check
+    # above ran unlocked, so under the owner's row lock the login proceeds only
+    # if the account still holds that hash at the same generation. Otherwise a
+    # password change or revocation committed in between, and the answer is
+    # the wrong-password one: same response, and the limiter is not reset.
+    owner = AuthController.lock_verified_login(session, VerifiedPassword.of(user))
+    if owner is None:
+        _refuse_login("wrong_credentials", ip, _m)
+    locked_user = owner.user
+
+    # Each login starts a new session family (S1D); stateless keeps none.
+    family = None if settings.is_stateless else new_session_family()
+    access_token, refresh_token, jti = AuthController.create_auth_tokens(
+        user=locked_user, session_family=family
+    )
+    user_id = locked_user.id
+
+    if settings.is_stateless:
+        # No session row: end the transaction to release the lock.
+        session.rollback()
+    else:
+        AuthController.create_auth_session(
+            session=session,
+            owner=owner,
+            jti=jti,
+            refresh_token=refresh_token,
+            session_family=family,
         )
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid credentials or inactive user",
-        )
+        if redis is not None:
+            RedisRefreshStore(redis).register(jti, _REFRESH_TTL_SECONDS)
 
     if redis is not None:
         LoginRateLimiter(redis).reset(email)
@@ -226,25 +258,8 @@ def login_access_token(
         _m.login_attempts_total.labels(result="success").inc()
 
     logger.info(
-        "event=login.success user_id=%s ip=%s ts=%s", str(user.id), ip, _now_iso()
+        "event=login.success user_id=%s ip=%s ts=%s", str(user_id), ip, _now_iso()
     )
-
-    # Each login starts a new session family (S1D); stateless keeps none.
-    family = None if settings.is_stateless else new_session_family()
-    access_token, refresh_token, jti = AuthController.create_auth_tokens(
-        user=user, session_family=family
-    )
-
-    if not settings.is_stateless:
-        AuthController.create_auth_session(
-            session=session,
-            user=user,
-            jti=jti,
-            refresh_token=refresh_token,
-            session_family=family,
-        )
-        if redis is not None:
-            RedisRefreshStore(redis).register(jti, _REFRESH_TTL_SECONDS)
 
     response.set_cookie(
         key="refresh_token",
@@ -357,11 +372,14 @@ def login_refresh_token(
     # observe the owner's current role/is_superuser/is_active/auth_generation so a
     # refresh racing a role/activation change cannot mint a token with stale
     # claims (3.4). create_auth_tokens then validates the canonical claim pair.
-    user = AuthController.reload_persisted_user_for_signing(
-        session=session, user_id=user_id
-    )
-    if user is None or user.is_active is not True:
+    # The owner's row lock also orders this refresh with login, the Google
+    # callback, logout, and every revocation (S1F, N98): it is held until the
+    # rotated row commits, so a newer login is either seen by the lineage check
+    # below or overwrites this rotation, never the reverse.
+    owner = AuthController.lock_owner_for_signing(session=session, user_id=user_id)
+    if owner is None or owner.user.is_active is not True:
         raise HTTPException(status_code=401, detail="Invalid user or inactive user")
+    user = owner.user
 
     # Generation binding, every mode (S1D, N70): a refresh token minted before
     # a password change, reset, remediation, or role change carries an older
@@ -427,7 +445,7 @@ def login_refresh_token(
                 )
         AuthController.create_auth_session(
             session=session,
-            user=user,
+            owner=owner,
             jti=new_jti,
             refresh_token=new_refresh_token,
             session_family=family,

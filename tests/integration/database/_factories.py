@@ -26,6 +26,7 @@ from auth_user_service.db_models.sessions import ClientSession, ClientSessionCre
 from auth_user_service.db_models.users import User
 from auth_user_service.services.client_sessions import SessionController
 from auth_user_service.services.freshness import TokenEvidence
+from tests.utils.fresh import lock_owner
 
 
 def jti(label: str) -> str:
@@ -92,7 +93,7 @@ def issue_session(
     now = aware_utc()
     return SessionController.create_client_session(
         session=session,
-        current_user=user,
+        owner=lock_owner(session, user),
         session_data=ClientSessionCreate(
             jwt_jti=jti or str(uuid.uuid4()),
             refresh_token_hash="r" * 64,
@@ -113,7 +114,7 @@ def login_actor(session: Session, user: User) -> TokenEvidence:
     now = aware_utc()
     row = SessionController.create_client_session(
         session=session,
-        current_user=user,
+        owner=lock_owner(session, user),
         session_data=ClientSessionCreate(
             jwt_jti=str(uuid.uuid4()),
             refresh_token_hash="r" * 64,

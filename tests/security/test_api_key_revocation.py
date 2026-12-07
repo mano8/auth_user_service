@@ -57,7 +57,7 @@ from auth_user_service.services.profile import ProfileController
 from auth_user_service.services.role_admin import change_user_authorization
 from tests.conftest import TEST_PASSWORD
 from tests.security._reauth import RecordingGate
-from tests.utils.fresh import fresh_user, login_session
+from tests.utils.fresh import fresh_user, lock_owner, login_session
 
 pytestmark = pytest.mark.security
 
@@ -371,7 +371,7 @@ def _issue(session: Session, user: User) -> tuple[str, str]:
     if not settings.is_stateless:
         AuthController.create_auth_session(
             session=session,
-            user=user,
+            owner=lock_owner(session, user),
             jti=jti,
             refresh_token=refresh,
             session_family=family,

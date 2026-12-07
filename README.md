@@ -131,8 +131,8 @@ All routes are prefixed with `API_PREFIX` (default `/user`).
 | login | POST | `/login/logout/` | JWT | End the caller's session family, clear its own cookie ([Logout](#logout)) |
 | login | POST | `/login/test-token/` | JWT | Validate access token, return current user |
 | google-api | GET | `/google-api/login-url/` | — | Return Google OAuth2 authorization URL (native-app PKCE flow) |
-| google-api | POST | `/google-api/exchange/` | — | One-time auth code exchange for tokens (PKCE verified, GETDEL atomic) |
-| google-auth | GET | `/google-auth/oauth-callback/` | — | Google OAuth2 PKCE callback — exchange code, create/update user |
+| google-api | POST | `/google-api/exchange/` | — | One-time auth code exchange for tokens (PKCE verified, GETDEL atomic); sets the `access_token` and `refresh_token` cookies |
+| google-auth | GET | `/google-auth/oauth-callback/` | — | Google OAuth2 PKCE callback — exchange code, create/update user; sets no cookie |
 | profile | GET | `/profile/get/me/` | JWT | Read own profile |
 | profile | PATCH | `/profile/update/me/` | JWT | Update own profile (`email`, `full_name`, `avatar` only — explicit allowlist). An email change needs `current_password`; each attempt is throttled per account and per client IP (`429`) before the password is checked |
 | profile | PATCH | `/profile/me/password/` | JWT | Change own password (PASSWORD accounts only; revokes every session, the caller's included — see [Password change](#password-change) for what that means per token mode). Each attempt is throttled per account and per client IP (`429`) before `current_password` is checked |
@@ -892,6 +892,16 @@ account. There is no implicit linking between Google and password identities:
 - An existing Google user keeps signing in by `sub`, even after their Google address changes.
 - Two concurrent first logins for the same new `sub` never fail with a `500`: the loser enters
   the winner's account.
+- The binding is checked again under the account's row lock before the session is written, so an
+  account deleted, rebound, disabled, or blocked after it was looked up is refused
+  (`account_changed`, `inactive`, `blocked`). That locked section runs off the event loop.
+
+The callback's redirect carries only the one-time code, in the URL fragment, and sets **no**
+cookie. `POST /google-api/exchange/` checks the PKCE verifier, then sets the `access_token` and
+`refresh_token` cookies on its own response (`HttpOnly`, `SameSite=Lax`, `Secure` outside
+`local`), so the client orders them with its other cookie-changing requests. The exchange's JSON
+body is unchanged: it never carries the refresh token or the `code_challenge`. A client stores the
+cookies only when it sends the exchange with credentials (`credentials: "include"`).
 
 Every refusal carries the same detail (`Google sign-in could not be completed for this account.`),
 so the response does not reveal which rule fired. The callback is a top-level navigation from
@@ -902,8 +912,8 @@ answers the generic JSON `400`. A failed token exchange never echoes its excepti
 exception type and upstream status go to the server log only. The reason goes to a `WARNING` log line
 (`event=google_login.refused reason=<reason> user_id=<id or ->`) and to the
 `oauth_attempts_total{provider="google", result="refused_<reason>"}` counter. The reasons are
-`email_unverified`, `subject_missing`, `email_in_use`, `subject_mismatch`, `inactive`, `blocked`
-and `provisioning_conflict`. The log never contains the email, the Google `sub`, or a token.
+`email_unverified`, `subject_missing`, `email_in_use`, `subject_mismatch`, `inactive`, `blocked`,
+`provisioning_conflict` and `account_changed`. The log never contains the email, the Google `sub`, or a token.
 
 A GOOGLE account cannot change its email through `PATCH /profile/update/me/` (`403`); see
 [Email change](#email-change).
@@ -1036,6 +1046,15 @@ also revoke the account's API keys, in every token mode (see
 **One session per account.** An account keeps one session row, and each login replaces it. In
 `stateful`, a login on another browser or device therefore ends the earlier one's session at the
 issuer, as `jti-status` consumers already did; that browser signs in again.
+
+**Every session writer takes the account's row lock first.** Password login, the Google callback,
+refresh, logout, the credential and role events, remediation, deletion, expired-session cleanup,
+and the session routes all lock the account's row (`SELECT … FOR UPDATE`) before they read or
+write its session row. So the live row is always the later writer's: a refresh of an older session
+can never overwrite a newer login. A password login checks the password before taking the lock,
+so its timing does not depend on contention; under the lock it proceeds only if the account still
+holds that password at the same `auth_generation`. A password change that committed in between
+makes it answer exactly like a wrong password.
 
 #### Runbook: after a database restore
 

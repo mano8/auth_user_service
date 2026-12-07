@@ -37,6 +37,15 @@ audit ``actor_role``). A stale actor raises
 :class:`~auth_user_service.services.freshness.StaleCredential` before anything
 is written. Routes that only revoke (admin session and key revocation) are
 exempt: a stale actor can only remove access there.
+
+**Every session writer holds the owner's lock (S1F, N98).** Password login, the
+Google callback, refresh, logout, the credential and role events, remediation,
+deletion, and session expiry all lock the owner's user row in this order before
+they read or write ``client_session``. Login and the expired-session purge get
+the lock through :func:`lock_session_owner`, whose :class:`LockedOwner` the
+session writers demand: :func:`require_locked_owner` refuses an owner that was
+not locked in the session's **current** transaction, so a caller that skipped
+the lock, or whose lock a commit already released, fails before it writes.
 """
 
 from __future__ import annotations
@@ -47,6 +56,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
+from sqlalchemy.orm import SessionTransaction
 from sqlmodel import Session, col, select
 
 from auth_sdk_m8.authorization import has_superuser_privileges
@@ -167,6 +177,61 @@ def lock_fresh_actor(
     ):
         raise StaleCredential("session_revoked")
     return LockedActor(actor=actor, policy=policy, rows=by_id)
+
+
+class OwnerNotLocked(RuntimeError):
+    """A session writer reached ``client_session`` without the owner's lock.
+
+    A programming error, never a client answer: every session writer takes the
+    owner's row lock first (S1F), so this only fires when a caller skipped it
+    or a commit released it before the write.
+    """
+
+
+@dataclass(frozen=True)
+class LockedOwner:
+    """A session owner's row, locked in *transaction* (S1F).
+
+    Only :func:`lock_session_owner` builds one. The lock lasts until that
+    transaction ends, so :func:`require_locked_owner` checks that the session
+    is still in it.
+    """
+
+    user: User
+    transaction: SessionTransaction
+
+
+def lock_session_owner(
+    session: Session, user_id: uuid.UUID, *, from_new_snapshot: bool = False
+) -> Optional[LockedOwner]:
+    """Lock and refresh the owner's row before a session write; ``None`` if gone.
+
+    With *from_new_snapshot* the caller's read-only transaction is rolled back
+    first, exactly as in :func:`lock_fresh_actor`: a login has already read the
+    account (its password check), which on MySQL/MariaDB ``REPEATABLE READ``
+    would hide a commit made while it waited for the lock.
+    """
+    if from_new_snapshot:
+        session.rollback()
+    rows = lock_user_rows(session, [user_id])
+    transaction = session.get_transaction()
+    if not rows or transaction is None:
+        return None
+    return LockedOwner(user=rows[0], transaction=transaction)
+
+
+def require_locked_owner(session: Session, owner: LockedOwner) -> User:
+    """The locked owner row, or :class:`OwnerNotLocked` if the lock is not held.
+
+    The lock is held only while the transaction that took it is the session's
+    current one; a commit or rollback since then released it.
+    """
+    if (
+        not isinstance(owner, LockedOwner)
+        or session.get_transaction() is not owner.transaction
+    ):
+        raise OwnerNotLocked("session_owner_not_locked")
+    return owner.user
 
 
 def require_locked_superuser(actor: User) -> None:
