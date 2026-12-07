@@ -4,7 +4,9 @@ Security invariant: *nobody stays inside through the removed link.* After a
 remediation run, every session of a reported account fails on each validation
 path — ``jti-status`` (DB-authoritative), refresh (lineage check), and the
 access-token / consumer-cache accelerators (durable blacklist + v2 publish
-effects) — and a repeat run is a no-op.
+effects) — and a repeat ``reported`` run is a no-op. The fleet-wide reach over
+sessionless accounts and API keys is in
+``tests/security/test_api_key_revocation.py`` (S1E).
 
 The database is shared across the session, so assertions are about the rows
 each test plants, never about the whole result.
@@ -144,10 +146,16 @@ def test_all_sessions_scope_revokes_unreported_accounts_too(
     assert {sample_user.id, google_user.id} <= set(result.user_ids)
     _assert_session_dead(db_session, sample_user, plain)
     _assert_session_dead(db_session, google_user, google)
+    # A repeat is safe but signs every account out again (N79).
+    db_session.refresh(sample_user)
+    generation = sample_user.auth_generation
     again = GoogleLinkRemediationController.run(
         db_session, RemediationScope.ALL_SESSIONS
     )
-    assert again.user_ids == ()
+    assert sample_user.id in again.user_ids
+    assert again.revoked_session_count == 0
+    db_session.refresh(sample_user)
+    assert sample_user.auth_generation == generation + 1
 
 
 def test_result_counts() -> None:

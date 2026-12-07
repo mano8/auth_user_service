@@ -105,7 +105,8 @@ def create_api_key(
         audiences: list[str] = (
             ApiKeyService.validate_audiences(body.audiences) if body.audiences else []
         )
-        lock_fresh_actor(session, current_user.evidence())
+        # The count below must see every key committed before the lock.
+        lock_fresh_actor(session, current_user.evidence(), from_new_snapshot=True)
 
         # The cap bounds *live* credentials only (APIKEY-LIFECYCLE-01): an
         # expired-but-unrevoked key must not force a manual revoke before a

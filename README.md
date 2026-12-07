@@ -138,7 +138,7 @@ All routes are prefixed with `API_PREFIX` (default `/user`).
 | profile | PATCH | `/profile/me/password/` | JWT | Change own password (PASSWORD accounts only; revokes every session, the caller's included — see [Password change](#password-change) for what that means per token mode). Each attempt is throttled per account and per client IP (`429`) before `current_password` is checked |
 | profile | DELETE | `/profile/delete/me/` | JWT | Delete own account (cascades to the user's sessions, API keys, and rate-limit rows) |
 | api-keys | GET | `/profile/api-keys/verify` | X-API-Key | Validate key header, enforce rate limits, return key metadata |
-| api-keys | POST | `/profile/api-keys/` | JWT | Create API key — plaintext returned once, never stored. Optional `access_mode` (`read_only`/`read_write`) and `audiences` (introspection consumer ids) are fixed at issuance (§3.11–§3.12); `409` on an invalid/ineligible audience |
+| api-keys | POST | `/profile/api-keys/` | JWT | Create API key — plaintext returned once, never stored. Optional `access_mode` (`read_only`/`read_write`) and `audiences` (introspection consumer ids) are fixed at issuance (§3.11–§3.12); `409` on an invalid/ineligible audience. Revoked again by a [credential change](#revoked-by-credential-events) |
 | api-keys | GET | `/profile/api-keys/` | JWT | List own API keys (metadata only) |
 | api-keys | GET | `/profile/api-keys/{key_id}` | JWT | Get single key metadata |
 | api-keys | DELETE | `/profile/api-keys/{key_id}` | JWT | Revoke API key |
@@ -155,7 +155,7 @@ All routes are prefixed with `API_PREFIX` (default `/user`).
 | users | POST | `/users/new_user/` | superuser | Create user with password |
 | users | POST | `/users/signup/` | superuser | Register user (no password set) |
 | users | GET | `/users/get/{user_id}/` | superuser | Get user by ID |
-| users | PATCH | `/users/update/{user_id}/` | superuser | Update user (role/`is_active` changes run under the superuser-set lock: revoke sessions, bump the auth generation, enqueue revocation to the durable outbox, and — on deactivation — revoke the user's API keys; returns `200` with `auth_generation` + `revocation_enqueued`; `409 last_superuser_required` if it would remove the last active superuser; `403` on self-promotion). An email or password change takes the user-row lock; `400 email_password_change_combined` when one request would change the email **and** set a password (an echoed unchanged email is accepted) |
+| users | PATCH | `/users/update/{user_id}/` | superuser | Update user (role/`is_active` changes run under the superuser-set lock: revoke sessions, bump the auth generation, enqueue revocation to the durable outbox, and — on deactivation, an email change, or a password set — revoke the user's API keys; returns `200` with `auth_generation` + `revocation_enqueued`; `409 last_superuser_required` if it would remove the last active superuser; `403` on self-promotion). An email or password change takes the user-row lock; `400 email_password_change_combined` when one request would change the email **and** set a password (an echoed unchanged email is accepted) |
 | users | DELETE | `/users/delete/{user_id}/` | superuser | Delete user (cascades to the user's sessions, API keys, and rate-limit rows; `409 last_superuser_required` if it would remove the last active superuser; self-deletion allowed subject to that rule) |
 | dashboard | GET | `/dashboard/users/activity/` | JWT | All-user activity stats (monthly) |
 | dashboard | GET | `/dashboard/users/activity/current/` | JWT | Own activity stats (monthly) |
@@ -936,7 +936,8 @@ password (the account, its data and its password are unchanged).
 #### Runbook: evict the sessions obtained through the implicit link
 
 Refusing new Google logins evicts nobody: a session and refresh token obtained through the old
-email match stay valid until they expire. Run the remediation **right after deploying** this
+email match stay valid until they expire, and an API key created from that session outlives
+both. Run the remediation **right after deploying** this
 release, after saving the report output from step 1 above (the remediation deletes the session
 rows the report reads, so a later report comes back clean):
 
@@ -947,8 +948,9 @@ docker compose exec auth python -m auth_user_service.scripts.google_link_remedia
 
 For each reported account it bumps `auth_generation`, deletes the session rows, and enqueues the
 durable outbox effects (Redis blacklist of each access JTI, user-wide v2 `session-revoked` event
-for consumer caches) — exactly what a role change does. `jti-status` denies those sessions at
-once, and the affected users sign in again with their password. What else stops working at once
+for consumer caches), as a role change does, and **revokes every API key of the account**, as a
+password change does. `jti-status` denies those sessions at once, the affected users sign in again
+with their password, and they create new API keys. What else stops working at once
 depends on `TOKEN_MODE` (see [Revocation and token modes](#revocation-and-token-modes)): the
 refresh tokens and the sensitive routes refuse them in every mode; only `stateful` also refuses
 the issued access tokens on every other route, while in `hybrid` and `stateless` those routes
@@ -959,17 +961,36 @@ finds, and the report misses an account whose Google evidence a later password l
 An access token whose row a later password login replaced is already refused by `jti-status` and
 stays wire-valid for stateless validation only until its own expiry.
 
-`--scope all-sessions` is the only **full-fleet guarantee**: it revokes every session without
-relying on that evidence (everyone signs in again):
+`stateless` keeps no session rows, so there the report, and with it `--scope reported`, **finds no
+account**: `--scope all-sessions` is the only eviction in that mode.
+
+`--scope all-sessions` is the only **full-fleet guarantee**: it covers **every account**, with or
+without a session row, without relying on that evidence (everyone signs in again):
 
 ```bash
 docker compose exec auth python -m auth_user_service.scripts.google_link_remediation \
   --scope all-sessions --confirm REVOKE-ALL-SESSIONS --actor <who> --reason <why>
 ```
 
-Each scope needs its own `--confirm` token; a mismatch exits `2` and touches nothing. The command
-logs the actor, the reason, the scope, account ids and counts — never an email, `sub`, token, or
-JTI — and a repeat run finds nothing left to revoke.
+It keeps API keys unless you ask for them, because revoking them breaks every integration of every
+user. **Ask for them wherever a session obtained through the link could have created a key and you
+cannot bound who or when:**
+
+```bash
+docker compose exec auth python -m auth_user_service.scripts.google_link_remediation \
+  --scope all-sessions --include-api-keys --confirm REVOKE-ALL-SESSIONS-AND-API-KEYS \
+  --actor <who> --reason <why>
+```
+
+Each of the three forms needs its own `--confirm` token; a mismatch exits `2` and touches nothing,
+and so do `--include-api-keys` and `--after-user-id` with `--scope reported`. The command logs the
+actor, the reason, the scope, account ids and counts — never an email, `sub`, token, JTI, or API
+key.
+
+Each account is revoked in its own transaction. A repeat of `--scope reported` finds nothing left
+to revoke. A repeat of `--scope all-sessions` is safe but **signs everyone out again**. Accounts
+are processed in batches, and each batch logs `last_user_id`; after an interruption, resume with
+the same command plus `--after-user-id <last_user_id>`.
 
 ### Revocation and token modes
 
@@ -1008,9 +1029,32 @@ email change, role change, deactivation, remediation, or deletion is refused, so
 token cannot chain past it. In `stateless`, where nothing else is tracked, a logout alone does not
 end the refresh token; it lives until it expires.
 
+**API keys.** A password change or set, an applied email change, and the `reported` remediation
+also revoke the account's API keys, in every token mode (see
+[Revoked by credential events](#revoked-by-credential-events)).
+
 **One session per account.** An account keeps one session row, and each login replaces it. In
 `stateful`, a login on another browser or device therefore ends the earlier one's session at the
 issuer, as `jti-status` consumers already did; that browser signs in again.
+
+#### Runbook: after a database restore
+
+A restore brings back every session, refresh lineage, and API key revoked after the backup was
+taken. Before reopening a restored database, with client traffic still cut off:
+
+```bash
+docker compose exec auth python -m auth_user_service.scripts.google_link_remediation \
+  --scope all-sessions --confirm REVOKE-ALL-SESSIONS --actor <who> --reason <why>
+```
+
+When keys may have been revoked since the backup, or the gap is unknown, add `--include-api-keys`
+and use `--confirm REVOKE-ALL-SESSIONS-AND-API-KEYS` instead.
+
+In `stateless` that command is **not enough on its own**. A restore rewinds `auth_generation`, so
+the one bump can land on a generation that a token issued after the backup already carries, and
+`stateless` has no session row to refuse it. Also set a new `REFRESH_SECRET_KEY`, leaving
+`REFRESH_SECRET_KEY_OLD` unset, and keep traffic cut off until `ACCESS_TOKEN_EXPIRE_MINUTES` have
+passed since the issuer last ran before the restore.
 
 ### Logout
 
@@ -1048,10 +1092,12 @@ as an identity change:
 - an applied change clears `email_verified`, bumps `auth_generation`, and revokes every session —
   the caller's included — with the durable outbox effects (per token mode, see
   [Revocation and token modes](#revocation-and-token-modes)). The client signs in again. The
-  change is logged as `event=profile.email_changed user_id=<id>` (never the address).
+  change is logged as `event=profile.email_changed user_id=<id>` (never the address);
+- an applied change also [revokes every API key](#revoked-by-credential-events).
 
 An administrator's email change through `PATCH /users/update/{user_id}/` also clears
-`email_verified` and revokes, and its response reports `revocation_enqueued: true`. Re-sending the
+`email_verified` and revokes, sessions and API keys alike, and its response reports
+`revocation_enqueued: true`. Re-sending the
 current address is not a change. The email and the password never change in one request: an
 update that would change the email **and** set a password answers
 `400 email_password_change_combined` and applies nothing, for every actor and every target role.
@@ -1074,7 +1120,8 @@ Every write of an existing account's password goes through one service (`service
   behind a shared NAT cannot lock everyone else out, and a success cannot reopen it. With Redis
   down, the throttle follows `RATE_LIMIT_FAILURE_MODE` (`503` when it fails closed);
 - an applied change bumps `auth_generation` and revokes every session — the caller's included —
-  with the durable outbox effects, in the same transaction as the new hash. The response stays
+  with the durable outbox effects, and [every API key](#revoked-by-credential-events), in the same
+  transaction as the new hash. The response stays
   `200`. What the issuer still accepts until expiry depends on `TOKEN_MODE` (see
   [Revocation and token modes](#revocation-and-token-modes)); the client signs in again with the
   new password;
@@ -1121,7 +1168,30 @@ API keys are created by authenticated users and validated by consumer services v
 - Created with `POST /profile/api-keys/` — plaintext key returned **once only**, never stored.
 - Stored as a SHA-256 hash in the database alongside metadata (name, expiry, revocation flag).
 - `last_used_at` is updated via a Redis write-behind queue flushed every 60 seconds.
-- Revoked with `DELETE /profile/api-keys/{key_id}`.
+- Revoked with `DELETE /profile/api-keys/{key_id}`, and by the events below. A revoked key is
+  never re-armed.
+
+### Revoked by credential events
+
+A key created from a stolen session must not survive what evicts the thief. Each of these revokes
+**every** API key of the account, issuer-local and audience-bound alike, in the same transaction:
+
+| Event | API keys |
+| --- | --- |
+| Password change (`PATCH /profile/me/password/`) or administrator password set | revoked |
+| Applied email change, self-service or administrator | revoked |
+| `google_link_remediation --scope reported` | revoked |
+| `google_link_remediation --scope all-sessions --include-api-keys` | revoked, fleet-wide |
+| Deactivation | revoked |
+| Account deletion | deleted with the account |
+| Role change, reactivation, name or avatar edit, `--scope all-sessions` without the option | kept |
+
+**Integrations must create new keys after their owner changes the password or the email.** A role
+change keeps keys because a key stores no role: it is authorized at its owner's current role.
+
+Key creation takes the owner's row lock, re-decides the caller's token under it, and holds it until
+the key is committed. So a creation that raced one of these events is either refused (`401`) with
+no key written, or committed first and then revoked by the event.
 
 ### Limited superadmin surface (§3.11–§3.12)
 
@@ -1130,7 +1200,7 @@ Superadmin authority over API keys is deliberately narrowed to **list + revoke**
 - `GET /api-keys/by-user/{user_id}/` lists any user's keys as **metadata only** — id, label, derived status (`active`/`revoked`/`expired`), `created_at`/`last_used_at`, owner id, and the immutable access mode. It never returns the raw key (never stored) or the stored `key_hash`; the response model structurally cannot carry either (secret non-exposure invariant). Being a read, it writes no audit row.
 - `POST /api-keys/revoke/{key_id}/` revokes any user's key through the **same authoritative revocation path** as the owner's own revoke (delete-equivalent — the key is rejected on its next use). Because it mutates non-owned data, it writes exactly one `delete` privileged-action audit row atomically with the revocation.
 
-Deactivation-driven key revocation (a user going inactive revokes their keys in the same transaction) is unchanged. Every other `/profile/api-keys/*` route stays scoped to the caller's own keys (`APIKEY-OWNER-01`).
+Revocation on deactivation and on [credential events](#revoked-by-credential-events) happens in the same transaction as the change. Every other `/profile/api-keys/*` route stays scoped to the caller's own keys (`APIKEY-OWNER-01`).
 
 ### Privileged-action audit trail and retention purge (Phase 7, 3.5.1)
 
@@ -1725,7 +1795,8 @@ a stale role.
 issuer ignores it. Once Enforce has applied, rollback below 2.0 is unsupported:
 incident response is a forward fix on the 2.0 line, or a full restore of the
 step-1 backup, which restores the pre-cutover session state as one consistent
-unit. Revocation is never rolled back for availability.
+unit. Revocation is never rolled back for availability: after any restore, follow
+[Runbook: after a database restore](#runbook-after-a-database-restore) before reopening.
 
 ### Linting & formatting
 

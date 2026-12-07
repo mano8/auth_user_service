@@ -207,7 +207,8 @@ def update_current_user(
     Role and activation changes run through the route-owned superuser-set
     transaction (``services.role_admin``): the last-superuser invariant and the
     no-self-promotion rule are enforced under the lock, sessions are revoked on
-    any authorization transition, and deactivation revokes the owner's API keys.
+    any authorization transition, and the owner's API keys are revoked on
+    deactivation, an applied email change, or a password set (S1E).
     The revocation side effects are enqueued to the durable outbox in the same
     transaction; the response returns ``200`` with the updated user plus
     ``auth_generation`` and ``revocation_enqueued`` once it commits (3.5.2).

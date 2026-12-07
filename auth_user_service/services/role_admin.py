@@ -21,7 +21,8 @@ so the invariant holds under real concurrency:
 5. Apply the mutation with the server-derived flag and the ``auth_generation``
    increment (3.5.1).
 6. Revoke the affected sessions in the same transaction; on **deactivation**
-   revoke the owner's API keys too (3.11).
+   (3.11) and on a **credential change** (an applied email change or a password
+   set, S1E) revoke the owner's API keys too. A role change keeps them.
 7. Enqueue the revocation side effects (Redis blacklist + user-wide v2 event) as
    durable outbox rows in the same transaction (3.5.2).
 8. Bump ``security_policy.revision`` and commit once.
@@ -55,7 +56,6 @@ from auth_user_service.services.actor_lock import (
     lock_fresh_actor,
     require_locked_superuser,
 )
-from auth_user_service.services.api_keys import ApiKeyService
 from auth_user_service.services.client_sessions import (
     SessionController,
 )
@@ -330,8 +330,10 @@ def change_user_authorization(
     matrix are enforced under the lock, the generation is bumped, sessions
     revoked, and the revocation side effects enqueued to the durable outbox on any
     authorization transition, and the owner's API keys are revoked on
-    deactivation — all committed once. An applied email change counts as such a
-    transition and also clears ``email_verified`` (S1A). A new ``password`` is
+    deactivation, an applied email change, or a password set (S1E) — all
+    committed once. A role change or reactivation keeps the keys. An applied
+    email change counts as such a transition and also clears
+    ``email_verified`` (S1A). A new ``password`` is
     applied through the password mutation service (A4): it is refused for a
     non-PASSWORD account (``PasswordNotAllowed``, nothing written) and, when
     applied, counts as a transition too. One that would change the email
@@ -356,11 +358,18 @@ def change_user_authorization(
     # Classified on the route's unlocked row only to decide whether the
     # policy lock is needed; every decision below re-reads the locked rows.
     needs_policy = _resolve_update_intent(db_user, user_in).affects_set
+    target_id = db_user.id
+    # The transaction starts at the lock (N78): an update that revokes API keys
+    # must not read them through the snapshot the route's own lookups fixed.
     locked = lock_fresh_actor(
-        session, actor, target_ids=[db_user.id], with_policy=needs_policy
+        session,
+        actor,
+        target_ids=[target_id],
+        with_policy=needs_policy,
+        from_new_snapshot=True,
     )
     require_locked_superuser(locked.actor)
-    if locked.target(db_user.id) is None:
+    if locked.target(target_id) is None:
         raise TargetUserNotFound("user_not_found")
     policy = locked.policy
     actor_row = locked.actor
@@ -395,9 +404,12 @@ def change_user_authorization(
 
     enqueued: list[RevocationOutbox] = []
     if authorization_changed:
-        enqueued = revoke_and_enqueue_authorization_change(session, db_user)
-    if intent.deactivated:
-        ApiKeyService.revoke_all_user_keys_in_tx(session, db_user.id)
+        # A deactivation is itself a transition, so this one call covers it.
+        enqueued = revoke_and_enqueue_authorization_change(
+            session,
+            db_user,
+            revoke_api_keys=(email_changed or password_changed or intent.deactivated),
+        ).effects
 
     session.add(db_user)
     if policy is not None and authorization_changed:

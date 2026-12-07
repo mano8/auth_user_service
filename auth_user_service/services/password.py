@@ -7,8 +7,11 @@ each one follows the same policy:
   typed :class:`PasswordNotAllowed`; the check reads the **stored** provider,
   never a client-supplied one, and no code path matches identities by email;
 - a mutation bumps ``auth_generation``, revokes every session — the caller's
-  included (``D-c``) — and enqueues the durable outbox effects, in the same
-  transaction as the new hash, so a client signs in again with the new password;
+  included (``D-c``) — and every API key (S1E), and enqueues the durable outbox
+  effects, in the same transaction as the new hash, so a client signs in again
+  with the new password and creates new keys;
+- the caller holds the account's row lock when it calls in, so the mutation is
+  ordered with API-key creation (``N78``);
 - a mutation is audited: the self-service change logs
   ``event=password.changed``; an admin set also writes the ``edit`` audit row of
   ``services.role_admin.change_user_authorization``.
@@ -110,7 +113,10 @@ class PasswordController:
         new_password: str,
         reauth: ReauthGate,
     ) -> PasswordChangeResult:
-        """Replace the caller's password and revoke every session, committing once.
+        """Replace the caller's password and revoke every credential, committing once.
+
+        Every session and API key goes. *db_user* is the **locked** row
+        (``lock_fresh_actor``): the commit here releases it.
 
         The current password is checked with constant work (the same check as
         login) after the provider check, and the attempt is charged to the
@@ -130,12 +136,14 @@ class PasswordController:
             raise PasswordUnchanged("password_unchanged")
 
         apply_new_password(db_user, new_password)
-        enqueued = revoke_and_enqueue_authorization_change(session, db_user)
+        revocation = revoke_and_enqueue_authorization_change(
+            session, db_user, revoke_api_keys=True
+        )
         session.add(db_user)
         session.commit()
         session.refresh(db_user)
 
-        record_enqueued_metrics(enqueued)
+        record_enqueued_metrics(revocation.effects)
         log_password_changed(db_user, actor_id=db_user.id)
         return PasswordChangeResult(
             user=db_user, auth_generation=db_user.auth_generation

@@ -91,7 +91,8 @@ def update_user_me(
 
     An email change needs ``current_password`` (PASSWORD accounts) and is
     refused for GOOGLE accounts. An applied change clears ``email_verified`` and
-    revokes every session, this one included, so the client signs in again.
+    revokes every session, this one included, and every API key, so the client
+    signs in again and creates new keys.
     Each ``current_password`` attempt is throttled per account and per client
     IP before the password is checked (``429``). A superseded or stale token
     is refused (``401``), and the decision is re-applied under the account's
@@ -99,7 +100,9 @@ def update_user_me(
     """
 
     try:
-        db_user = lock_fresh_actor(session, current_user.evidence()).actor
+        db_user = lock_fresh_actor(
+            session, current_user.evidence(), from_new_snapshot=True
+        ).actor
         result = ProfileController.update_me(
             session,
             db_user,
@@ -150,13 +153,16 @@ def update_password_me(
     Refused for an account that does not sign in with a password (GOOGLE). An
     applied change bumps ``auth_generation`` and revokes every session, this
     one included, so the client signs in again with the new password (``D-c``).
+    Every API key of the account is revoked with it (S1E).
     Each attempt is throttled per account and per client IP before the current
     password is checked (``429``). A superseded or stale token is refused
     (``401``), and the decision is re-applied under the account's row lock,
     which the change commits with (S1D).
     """
     try:
-        db_user = lock_fresh_actor(session, current_user.evidence()).actor
+        db_user = lock_fresh_actor(
+            session, current_user.evidence(), from_new_snapshot=True
+        ).actor
         PasswordController.change_own_password(
             session,
             db_user,

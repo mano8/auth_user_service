@@ -305,20 +305,21 @@ class ApiKeyService:
         """Mark every non-revoked API key owned by *user_id* as revoked (3.11).
 
         Transaction-neutral: it flips ``revoked`` on the owner's keys in memory
-        and does **not** commit, so the route-owned deactivation transaction
-        revokes the keys atomically with the ``is_active=false`` write and the
-        generation bump. Reactivation never clears ``revoked`` — an
-        incident-response deactivation must not silently re-arm possibly
-        compromised credentials — so this is only ever called on deactivation.
-        Returns the number of keys revoked.
+        and does **not** commit, so the caller's transaction revokes the keys
+        atomically with the generation bump. It runs on deactivation (3.11) and
+        on every credential event (S1E), through
+        :func:`~auth_user_service.services.revocation.revoke_and_enqueue_authorization_change`.
+        Nothing ever clears ``revoked`` again — an incident response must not
+        silently re-arm possibly compromised credentials. Returns the number of
+        keys revoked.
 
         The keys are read with a locking read (S1D). The caller already holds
         the owner's row lock, which key creation also takes before it inserts
         (``lock_fresh_actor``), so a key committed while this transaction
         waited for that lock is visible here. A plain read would answer from
         the MySQL/MariaDB ``REPEATABLE READ`` snapshot taken when the request
-        first read the owner, miss that key, and leave it live on a
-        deactivated account.
+        first read the owner, miss that key, and leave it live on an account
+        that was just deactivated or had its credential changed.
         """
         keys = session.exec(
             select(ApiKey)

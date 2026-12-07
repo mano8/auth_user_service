@@ -20,6 +20,16 @@ policy row (when needed) → user rows in ascending id, in one statement → the
 rows below them (sessions, API keys, outbox). It generalizes the former
 policy → single-user rule of ``role_admin``.
 
+**Where the transaction starts (S1E, N78).** On MySQL/MariaDB ``REPEATABLE
+READ`` the first plain read fixes the transaction's snapshot, and a request has
+already read (its dependencies) before it gets here. A later plain read, such as
+the API-key count, would then miss what committed while the request waited for
+the lock, and MariaDB's snapshot isolation aborts a locking read of such a row
+(``1020``). A mutation that creates or revokes API keys therefore passes
+``from_new_snapshot=True``: the read-only transaction is ended first, so the
+next one starts at the lock. It discards anything pending and releases any lock
+already held, so it is only for a caller that has written and locked nothing.
+
 The locked actor's current ``role``, ``is_superuser`` and ``is_active`` then
 replace the token's claims for every authorization decision in that
 transaction (the role matrix, self-promotion, the last-superuser rule, and the
@@ -134,6 +144,7 @@ def lock_fresh_actor(
     *,
     target_ids: Iterable[uuid.UUID] = (),
     with_policy: bool = False,
+    from_new_snapshot: bool = False,
 ) -> LockedActor:
     """Lock the policy (when needed) and every user row, then re-decide the actor.
 
@@ -141,8 +152,12 @@ def lock_fresh_actor(
     :class:`~auth_user_service.services.freshness.StaleCredential` when the
     actor's token is superseded, revoked, or stale on the locked rows, before
     anything is written. Runs inside the caller's transaction; the caller
-    commits (or rolls back) and so releases every lock.
+    commits (or rolls back) and so releases every lock. With
+    *from_new_snapshot* the caller's read-only transaction is rolled back first
+    (see the module docstring).
     """
+    if from_new_snapshot:
+        session.rollback()
     policy = acquire_superuser_set_lock(session) if with_policy else None
     rows = lock_user_rows(session, [evidence.user_id, *target_ids])
     by_id = {row.id: row for row in rows}

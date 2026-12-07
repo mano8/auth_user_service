@@ -26,7 +26,10 @@ forbid changing the email and the password in one request (`S1B`, findings
 `N25`, `N26`, `N39`, `N47`, `N54`, `N120`). Revocation then holds at the
 issuer in every token mode, privileged changes are authorized from the stored
 account, and logout ends its own session family (`S1D`, findings `N69`,
-`N70`, `N89`, `N91`, `N100`). No route is added and `CONTRACT_VERSION` stays
+`N70`, `N89`, `N91`, `N100`). Credential changes and the remediation now
+revoke API keys, key creation is serialized with them, and the fleet-wide
+remediation reaches every account (`S1E`, findings `N71`, `N78`, `N79`). No
+route is added and `CONTRACT_VERSION` stays
 `"2.0"`. `PATCH /profile/update/me/` gains one optional request field,
 `current_password`. One table, `auth_identity_block`, and one nullable column,
 `auth_client_session.session_family`, are added by additive revisions in each
@@ -173,6 +176,24 @@ so they can be applied ahead of the rollout.
   access token now decides whose family ends; a cookie of another account or
   another family is neither revoked nor cleared. A matching cookie ends with
   its family and is cleared.
+- **A credential change revokes API keys** (`N71`). Keys were revoked only on
+  deactivation, so a key created from a stolen session outlived the password
+  change, the email change, and the remediation meant to evict the thief. A
+  password change (self-service or administrator set), an applied email change
+  (self-service or administrator), and `google_link_remediation --scope
+  reported` now revoke every API key of the account, issuer-local and
+  audience-bound alike, in the same transaction. A role change keeps them.
+- **Key creation is serialized with those events** (`N78`). Creation takes the
+  owner's row lock, re-decides the caller's token under it, and holds it to the
+  commit, so a creation racing an event is refused or revoked, never left live.
+  The creation and the credential change start their transaction at that lock.
+  On MySQL and MariaDB, whose snapshot could otherwise predate it, this also
+  stops concurrent creations from exceeding `API_KEY_MAX_PER_USER`, and a
+  change that waited on a creation from failing with `503` on MariaDB.
+- **The fleet-wide remediation reaches every account** (`N79`). It enumerated
+  only accounts holding a session row, so it missed `stateless` token holders,
+  signed-out accounts, and accounts that only use API keys. `--scope
+  all-sessions` now bumps every account.
 - **Re-authentication is throttled** (`N26`). `PATCH /profile/update/me/`
   (email change) and `PATCH /profile/me/password/` ran the `current_password`
   check unthrottled, so a stolen session could guess the password at hash
@@ -222,6 +243,14 @@ so they can be applied ahead of the rollout.
 
 ### Changed
 
+- **Behavior change: integrations must create new API keys after their owner
+  changes the password or the email**, or an administrator does it for them.
+  Revoked keys are not restored.
+- **Behavior change: `google_link_remediation`.** `--scope reported` also
+  revokes the reported accounts' API keys. `--scope all-sessions` signs out
+  every account, not only those with a session row, and a repeat signs them out
+  again (it is no longer a no-op). `stateless` keeps no session rows, so there
+  `--scope reported` finds no account and `all-sessions` is the only eviction.
 - **Behavior change: password accounts lose Google sign-in.** A user who
   signed into a PASSWORD account with Google must now use the password. The
   account itself is unchanged. `python -m auth_user_service.scripts.google_link_report`
@@ -328,10 +357,14 @@ so they can be applied ahead of the rollout.
   command above. `--scope reported` (default, `--confirm
   REVOKE-GOOGLE-LINKED-SESSIONS`) revokes the report's accounts, which are a
   **lower bound** (see the report below); `--scope all-sessions`
-  (`--confirm REVOKE-ALL-SESSIONS`) revokes every account holding a session
-  and is the only **full-fleet guarantee**. Both take `--actor` and
-  `--reason`, log ids and counts only, and are idempotent. What an issued
-  token still does afterwards depends on `TOKEN_MODE` (Security, above).
+  (`--confirm REVOKE-ALL-SESSIONS`) revokes every account and is the only
+  **full-fleet guarantee**. It keeps API keys unless `--include-api-keys` is
+  given, with its own token `--confirm REVOKE-ALL-SESSIONS-AND-API-KEYS`. It
+  logs `last_user_id` per batch and resumes with `--after-user-id`. Both scopes
+  take `--actor` and `--reason` and log ids and counts only; `reported` is
+  idempotent. What an issued token still does afterwards depends on
+  `TOKEN_MODE` (Security, above). The README adds the runbook to follow after a
+  database restore.
 - `auth_user_service.scripts.google_identity_unblock`: lifts the Google
   identity block of an admin-deleted account, by that account's id
   (`--user-id`, `--actor`, `--reason`). Idempotent.

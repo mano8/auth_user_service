@@ -11,7 +11,7 @@ token must not be enough (``N3``, ``N17``):
   password cannot use the conflict answer to learn which addresses exist;
 - an applied change clears ``email_verified``, bumps ``auth_generation``,
   revokes every session (the caller's included) with the same durable outbox
-  effects as a role change, and is audited.
+  effects as a role change, revokes every API key (S1E), and is audited.
 
 A mail-confirmed ``pending_email`` flow is a later step (``A2``).
 """
@@ -99,6 +99,10 @@ class ProfileController:
     ) -> ProfileUpdateResult:
         """Apply an allowlisted self-service update, committing once.
 
+        *db_user* is the **locked** row (``lock_fresh_actor``), so an email
+        change is ordered with API-key creation (``N78``). A change of the name
+        or avatar alone revokes nothing.
+
         Raises a :class:`ProfileUpdateError` subclass, the password service's
         :class:`IncorrectCurrentPassword`, or a
         :class:`~auth_user_service.services.reauth.ReauthThrottleError` when
@@ -124,7 +128,9 @@ class ProfileController:
         enqueued: list[RevocationOutbox] = []
         if email_changed:
             db_user.email_verified = False
-            enqueued = revoke_and_enqueue_authorization_change(session, db_user)
+            enqueued = revoke_and_enqueue_authorization_change(
+                session, db_user, revoke_api_keys=True
+            ).effects
         session.add(db_user)
         session.commit()
         session.refresh(db_user)
