@@ -611,6 +611,7 @@ Controls the fixed-window rate limits applied to the login and refresh-token end
 | -------- | ------- | ----------- |
 | `LOGIN_RATE_LIMIT_REQUESTS` | `5` | Max login attempts per window per email before 429 |
 | `LOGIN_RATE_LIMIT_WINDOW_MINUTES` | `15` | Brute-force window in minutes |
+| `LOGIN_IP_RATE_LIMIT_REQUESTS` | `50` | Max login attempts per window per client IP, across every email (same window). Keep it above the per-email limit so a shared NAT is not locked out; the IP is the one `TRUSTED_PROXY_IPS` resolves |
 | `REFRESH_RATE_LIMIT_REQUESTS` | `10` | Max refresh token rotations per window per user |
 | `REFRESH_RATE_LIMIT_WINDOW_MINUTES` | `5` | Churn-prevention window in minutes |
 
@@ -631,6 +632,7 @@ Every fixed-window counter — login (per email and per IP), refresh, Google cod
 | `API_KEY_DEFAULT_LIMIT_MONTH` | no | `200000` | Default requests per month |
 | `API_KEY_MAX_PER_USER` | no | `10` | Maximum API keys a user may create |
 | `API_KEY_MAX_AUDIENCES` | no | `3` | Maximum introspection audiences bindable to a single API key (§3.12) |
+| `API_KEY_INTROSPECTION_ANTIABUSE_PER_MINUTE` | no | `600` | Per-consumer cap on `/private` API-key introspection calls per minute: bounds how fast one internal consumer can probe keys, without touching the per-key counters |
 
 ### Observability
 
@@ -681,7 +683,7 @@ masquerading as production.
 | -------- | ------- | ----------- |
 | `API_BIND_IP` | `127.0.0.1` | Host IP Traefik binds port 9000 to. Set to `0.0.0.0` for LAN/public exposure |
 | `TRUSTED_PROXY_COUNT` | `1` | Number of trusted reverse-proxy hops in front of this service. The real client is the `TRUSTED_PROXY_COUNT`-th `X-Forwarded-For` entry **from the right** (each proxy appends the peer it saw). Set to `0` to ignore the forwarded headers entirely (no proxy in front). |
-| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | CIDRs or IPs (comma-separated) of the proxies whose forwarded headers are trusted. The headers are read only when the **connecting peer** is inside one of them; any other peer is the client itself. Validated at startup; `*` is refused; empty means the default. Must describe the same proxy chain as `TRUSTED_PROXY_COUNT` |
+| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | CIDRs or IPs (comma-separated) of the proxies whose forwarded headers are trusted. The headers are read only when the **connecting peer** is inside one of them; any other peer is the client itself. Validated at startup; `*` is refused; empty means the default. Must describe the same proxy chain as `TRUSTED_PROXY_COUNT`. The default trusts every Docker bridge, so narrow it to the proxy's own address: the maintained stacks pin Traefik and set `172.16.0.2/32` |
 | `STRICT_PRODUCTION_MODE` | `false` | When `true`, enforce production-grade checks (e.g. secure cookies) even in non-production environments |
 
 ---
@@ -780,14 +782,20 @@ peer decides trust**:
 2. **Application** — `X-Forwarded-For` and `X-Forwarded-Proto` are read only when the TCP peer is
    inside `TRUSTED_PROXY_IPS` (default `172.16.0.0/12`, every Docker bridge network). The client is
    then the `TRUSTED_PROXY_COUNT`-th entry from the right; a shorter chain or an entry that is not
-   an IP falls back to the peer. Any other peer — a container on the API's network, or the image
-   run without its proxy — is the client itself, whatever headers it sends. `TRUSTED_PROXY_COUNT=0`
-   ignores the headers entirely (no proxy in front).
+   an IP falls back to the peer. Any peer **outside** `TRUSTED_PROXY_IPS` is the client itself,
+   whatever headers it sends. `TRUSTED_PROXY_COUNT=0` ignores the headers entirely (no proxy in
+   front).
 
-`TRUSTED_PROXY_COUNT` and `TRUSTED_PROXY_IPS` must describe the same proxy chain. A proxy outside
-`172.16.0.0/12` must be added to `TRUSTED_PROXY_IPS`, or every client shares the proxy's address
-and its rate-limit budget. Where the proxy has a fixed address, narrowing `TRUSTED_PROXY_IPS` to it
-is stronger still. Uvicorn's own rule (the rightmost address outside the trusted range) is
+**Narrow `TRUSTED_PROXY_IPS` to the proxy's own address.** The default, `172.16.0.0/12`, covers
+every Docker bridge network, so with it every container on the API's network — a consumer service,
+an exporter, a compromised sidecar — is a trusted peer and can still choose its own client IP with
+`X-Forwarded-For`, getting a fresh per-IP rate-limit budget (per-email and per-account limits
+still hold). The maintained stacks therefore pin Traefik to `172.16.0.2` (`ipv4_address`, with
+dynamic addresses kept in `ip_range: 172.16.1.0/24` so no other container can take it) and set
+`TRUSTED_PROXY_IPS=172.16.0.2/32` in `auth.env`. A deployment with its own proxy lists that
+proxy's address. `TRUSTED_PROXY_COUNT` and `TRUSTED_PROXY_IPS` must describe the same proxy chain;
+a proxy outside `TRUSTED_PROXY_IPS` makes every client share the proxy's address and its
+rate-limit budget. Uvicorn's own rule (the rightmost address outside the trusted range) is
 deliberately not used: a client whose own address is inside the trusted range, common on LANs,
 would be skipped as a proxy and a forged entry used instead.
 
@@ -1023,8 +1031,8 @@ unreachable database answers `503`, never an acceptance.
 The **sensitive routes** decide every token freshly in every mode: `PATCH /profile/update/me/`,
 `PATCH /profile/me/password/`, `DELETE /profile/delete/me/`, `POST /profile/api-keys/`,
 `GET /api-keys/by-user/{user_id}/`, `POST /api-keys/revoke/{key_id}/`, `POST /users/new_user/`,
-`POST /users/signup/`, `PATCH /users/update/{user_id}/`, `DELETE /users/delete/{user_id}/`, and
-`POST /security/audit-log/purge`. In `hybrid` they apply the `stateful` decision; in `stateless`,
+`POST /users/signup/`, `PATCH /users/update/{user_id}/`, `DELETE /users/delete/{user_id}/`,
+`POST /security/audit-log/purge`, and `POST /security/api-keys/purge`. In `hybrid` they apply the `stateful` decision; in `stateless`,
 which keeps no session rows, they compare the token's `gen` claim with the owner's current
 `auth_generation` and `is_active`. A refused token answers `401 Session revoked`.
 
@@ -1240,7 +1248,7 @@ Effective downstream authority is the intersection *owner's current role ∩ key
 
 Revocation is delete-**equivalent** for authorization but not a delete: a revoked key's row persists (`revoked = true`), and an expired key's row persists unchanged. Nothing removes an `ApiKey` row except `ON DELETE CASCADE` from a deleted owner, so dead rows — and their `api_key_audiences` and per-key `RateLimit` children — accumulate indefinitely without an explicit purge.
 
-`POST /security/api-keys/purge` (excluded from the OpenAPI schema, JWT-only, rate limited, superadmin-only) is that purge, mirroring the audit-log purge above: a key is **dead** when it is revoked (dated by `updated_at`, which stops advancing once revoked) or carries a non-null `expires_at` in the past (`expires_at IS NULL` never qualifies). Rows dead longer than a chosen window — `1w`/`1m`/`3m`/`6m`/`1y` — are bulk-deleted; a window shorter than `API_KEY_PURGE_MIN_RETENTION_SECONDS` (default >= 90 days, a **dedicated** floor independent of the audit table's) is rejected with `400`. Deletes run in `API_KEY_PURGE_BATCH_SIZE`-row `FOR UPDATE SKIP LOCKED` batches; deleting the parent row cascades `api_key_audiences` and `RateLimit` in the same operation — there is deliberately no audience-only delete path. The purge writes its own `delete` maintenance audit row (actor, window, rows removed), timestamped after the horizon so it survives the purge that wrote it. Its request/signature shape carries no key-id/owner-id parameter, so a targeted single-key purge is not expressible.
+`POST /security/api-keys/purge` (excluded from the OpenAPI schema, JWT-only, rate limited, superadmin-only) is that purge, mirroring the audit-log purge above: a key is **dead** when it is revoked (dated by `updated_at`, which stops advancing once revoked) or carries a non-null `expires_at` in the past (`expires_at IS NULL` never qualifies). Rows dead longer than a chosen window — `1w`/`1m`/`3m`/`6m`/`1y` — are bulk-deleted; a window shorter than `API_KEY_PURGE_MIN_RETENTION_SECONDS` (default >= 90 days, a **dedicated** floor independent of the audit table's) is rejected with `400`. Deletes run in `API_KEY_PURGE_BATCH_SIZE`-row `FOR UPDATE SKIP LOCKED` batches; deleting the parent row cascades `api_key_audiences` and `RateLimit` in the same operation — there is deliberately no audience-only delete path. The purge writes its own `delete` maintenance audit row (actor, window, rows removed), timestamped after the horizon so it survives the purge that wrote it. Its request/signature shape carries no key-id/owner-id parameter, so a targeted single-key purge is not expressible. Like the audit-log purge it is a sensitive route: a stale token is refused (`401`), every batch re-decides the caller under its row lock (a demoted or revoked superadmin deletes nothing more, `401`/`403`), and the maintenance row records the stored role, never the token's claim.
 
 The per-user creation cap (`API_KEY_MAX_PER_USER`) excludes both revoked **and** expired keys, so it bounds only *live* credentials — an expired row no longer forces a manual revoke before a replacement can be issued. The purge, not the cap, is what bounds total rows.
 

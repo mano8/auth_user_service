@@ -217,11 +217,12 @@ In `hybrid` mode, access tokens remain valid for their full lifetime after logou
 | `AUTH_SERVICE_ROLE` | `issuer` | Signs tokens with the RSA private key |
 | `SELECTED_DB` | `Mysql` | `Mysql`, `Mariadb`, or `Postgres` — this stack runs real MySQL, so it must declare `Mysql` (4.6 dialect declaration); a MariaDB deployment must declare `Mariadb` instead |
 | `LOGIN_RATE_LIMIT_REQUESTS` | `5` | Max login attempts per window per email |
+| `LOGIN_IP_RATE_LIMIT_REQUESTS` | `50` | Max login attempts per window per client IP, across every email |
 | `LOGIN_RATE_LIMIT_WINDOW_MINUTES` | `15` | Login rate-limit window in minutes |
 | `REFRESH_RATE_LIMIT_REQUESTS` | `10` | Max refresh rotations per window per user |
 | `REFRESH_RATE_LIMIT_WINDOW_MINUTES` | `5` | Refresh rate-limit window in minutes |
 | `TRUSTED_PROXY_COUNT` | `1` | Trusted proxy hops for real client IP extraction. Set to `0` if no proxy. |
-| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | Peers whose forwarded headers are trusted; any other peer is the client. Same chain as `TRUSTED_PROXY_COUNT`; `*` is refused. |
+| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | Peers whose forwarded headers are trusted; any other peer is the client. Same chain as `TRUSTED_PROXY_COUNT`; `*` is refused. This stack sets `172.16.0.2/32`: Traefik's pinned address (`ipv4_address` in `docker-compose.yml`), so a sibling container cannot forge its client IP. The default trusts every Docker bridge. |
 | `METRICS_ENABLED` | `false` | Set to `true` to expose `/user/metrics` |
 | `TOKEN_ISSUER` | `https://auth.example.com` | `iss` claim; must be identical in every consumer. Required when `TOKEN_STRICT_VALIDATION=true` |
 | `TOKEN_AUDIENCE` | `https://api.example.com` | `aud` claim; must be identical in every consumer. Required when `TOKEN_STRICT_VALIDATION=true` |

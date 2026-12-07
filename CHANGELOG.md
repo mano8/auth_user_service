@@ -252,7 +252,20 @@ so they can be applied ahead of the rollout.
   client is then the `TRUSTED_PROXY_COUNT`-th entry from the right. Uvicorn
   starts with `--no-proxy-headers`. **A deployment whose proxy is outside
   `172.16.0.0/12` must add the proxy's address to `TRUSTED_PROXY_IPS`, or every
-  client shares the proxy's rate-limit budget.**
+  client shares the proxy's rate-limit budget.** The default still covers every
+  Docker bridge network, so a container on the API's network stays a trusted
+  peer until `TRUSTED_PROXY_IPS` is narrowed to the proxy's own address. Every
+  maintained stack now does that: Traefik is pinned to `172.16.0.2`
+  (`ipv4_address`; dynamic addresses come from `ip_range: 172.16.1.0/24`), and
+  `auth.env` sets `TRUSTED_PROXY_IPS=172.16.0.2/32`.
+- **The API-key purge is a sensitive route** (`N89`). `POST
+  /security/api-keys/purge` took the caller's role from the token's claims and
+  ran without the freshness decision, so a superadmin token that was
+  superseded, revoked, or demoted could still delete dead key rows (forensic
+  records) until it expired in `hybrid` and `stateless`. Like the audit-log
+  purge, it now refuses a stale token (`401`), re-decides the caller under its
+  row lock before every batch (`401`/`403`, nothing more deleted), and records
+  the stored role in its maintenance row.
 - **The email and the password can no longer change in one request**
   (contract decision 9). For any actor and any target role, superusers and
   self-edits included, `PATCH /users/update/{user_id}/` answers
@@ -383,6 +396,18 @@ so they can be applied ahead of the rollout.
 - `vault_dev_m8/auth.env.example`: the commented `GOOGLE_OAUTH_REDIRECT_URI`
   was an `http` URL, which the stack's `ENVIRONMENT=staging` refuses at
   startup. It is now the stack's `https` callback, with the rule beside it.
+- The other local `auth.env.example` files gave the Google callback as
+  `/api/v1/google-auth/oauth-callback/`, but those stacks mount the service
+  under `API_PREFIX=/user`, and Traefik routes `/api` to its own dashboard. The
+  example is now `http://localhost:8000/user/google-auth/oauth-callback/`.
+- Env templates: `LOGIN_IP_RATE_LIMIT_REQUESTS` and
+  `API_KEY_INTROSPECTION_ANTIABUSE_PER_MINUTE` are documented in every
+  `auth.env` template and the README. The production templates gain the rate
+  limits, the Redis TLS keys, and the Google block (with the mandatory
+  `https` callback), and
+  `vault_dev_m8/auth.env.prod_example` gains the hardened production posture
+  it lacked: `STRICT_PRODUCTION_MODE`, `ALLOWED_HOSTS`, `SESSION_COOKIE_SECURE`,
+  the fail-closed degradation policy, proxy trust, and the event stream.
 
 ### Added
 
@@ -422,7 +447,8 @@ so they can be applied ahead of the rollout.
 - `PATCH /profile/update/me/` request field `current_password` (optional,
   8–128 characters, never stored).
 - Setting `TRUSTED_PROXY_IPS` (comma-separated CIDRs or IPs, default
-  `172.16.0.0/12`), documented in every `auth.env.example`.
+  `172.16.0.0/12`), set to the pinned Traefik address (`172.16.0.2/32`) in
+  every maintained stack's `auth.env` template.
 - Test layer `redis_integration` (a real Redis container with the stacks' own
   ACL; `pytest -m redis_integration tests/integration/redis`), excluded from
   the default run like Layer B: limiter TTLs, fault injection, and concurrent

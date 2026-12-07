@@ -337,14 +337,17 @@ def _enforce_api_key_purge_rate_limit(redis: RedisDep, user_id: str) -> None:
 
 
 @router.post(
-    "/api-keys/purge", include_in_schema=False, response_model=ApiKeyPurgeResponse
+    "/api-keys/purge",
+    include_in_schema=False,
+    response_model=ApiKeyPurgeResponse,
+    dependencies=[Depends(get_current_active_superuser)],
 )
 def purge_api_keys(
     *,
     session: SessionDep,
     redis: RedisDep,
     payload: ApiKeyPurgeRequest,
-    current_user: UserModel = Depends(get_current_active_superuser),
+    current_user: CurrentUserFresh,
 ) -> Any:
     """Superadmin-only maintenance action: the dead-`ApiKey`-row lifecycle's
     only removal path (`APIKEY-LIFECYCLE-01`).
@@ -361,7 +364,11 @@ def purge_api_keys(
     rows removed) in the same call, which survives because it is newer than
     the horizon it was computed from. JWT-only (inherited from
     `get_current_active_superuser`), excluded from the OpenAPI schema, and
-    rate limited.
+    rate limited. A sensitive route, like the audit-log purge (S1D, ``N89``):
+    a stale token is refused (`401`), and every batch re-decides the actor
+    under its row lock, so a demoted or revoked superadmin deletes nothing
+    more (`401`/`403`), and the maintenance audit row records the **stored**
+    role, never the token's claim.
     """
     _enforce_api_key_purge_rate_limit(redis, str(current_user.id))
 
@@ -371,8 +378,17 @@ def purge_api_keys(
             window=payload.window,
             actor_user_id=current_user.id,
             actor_role=current_user.role,
+            authorize=_locked_superuser_role(current_user.evidence()),
         )
     except ApiKeyPurgeRetentionFloorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except StaleCredential as exc:
+        session.rollback()
+        raise HTTPException(status_code=401, detail=SESSION_REVOKED_DETAIL) from exc
+    except ActorNotAuthorized as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=403, detail=NOT_ENOUGH_PRIVILEGES_DETAIL
+        ) from exc
 
     return ApiKeyPurgeResponse(window=result.window, removed=result.removed)

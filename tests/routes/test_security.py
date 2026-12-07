@@ -466,13 +466,13 @@ class TestPurgeApiKeysRoute:
         ]
         assert get_current_active_superuser in dependants
 
-    def test_superadmin_purge_removes_dead_key(self, db_session, sample_user) -> None:
-        import uuid as _uuid
+    @staticmethod
+    def _dead_key(db_session, owner) -> uuid.UUID:
         from datetime import datetime, timedelta, timezone
 
         dead = ApiKey(
-            key_hash=(_uuid.uuid4().hex + _uuid.uuid4().hex),
-            user_id=sample_user.id,
+            key_hash=(uuid.uuid4().hex + uuid.uuid4().hex),
+            user_id=owner.id,
             name="dead",
             revoked=True,
             expires_at=None,
@@ -480,8 +480,54 @@ class TestPurgeApiKeysRoute:
         )
         db_session.add(dead)
         db_session.commit()
+        return dead.id
 
-        actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
+    def test_superseded_token_purges_nothing_401(
+        self, db_session, superuser, sample_user
+    ) -> None:
+        """A stale superadmin token deletes no key row (S1D, N89)."""
+        dead_id = self._dead_key(db_session, sample_user)
+        actor = MagicMock()
+        actor.id = superuser.id
+        actor.role = superuser.role
+        actor.evidence.return_value = stale_evidence(superuser)
+        redis = MagicMock()
+        redis.eval.return_value = [1]
+
+        with pytest.raises(HTTPException) as exc_info:
+            purge_api_keys(
+                session=db_session,
+                redis=redis,
+                payload=ApiKeyPurgeRequest(window=RetentionWindow.ONE_YEAR),
+                current_user=actor,
+            )
+        assert exc_info.value.status_code == 401
+        assert db_session.get(ApiKey, dead_id) is not None
+
+    def test_demoted_superadmin_row_purges_nothing_403(
+        self, db_session, sample_user
+    ) -> None:
+        """A superadmin token whose stored row is a USER is refused (S1D)."""
+        dead_id = self._dead_key(db_session, sample_user)
+        actor = fresh_user(db_session, sample_user)
+        redis = MagicMock()
+        redis.eval.return_value = [1]
+
+        with pytest.raises(HTTPException) as exc_info:
+            purge_api_keys(
+                session=db_session,
+                redis=redis,
+                payload=ApiKeyPurgeRequest(window=RetentionWindow.ONE_YEAR),
+                current_user=actor,
+            )
+        assert exc_info.value.status_code == 403
+        assert db_session.get(ApiKey, dead_id) is not None
+
+    def test_superadmin_purge_removes_dead_key(
+        self, db_session, superuser, sample_user
+    ) -> None:
+        dead_id = self._dead_key(db_session, sample_user)
+        actor = fresh_user(db_session, superuser)
         redis = MagicMock()
         redis.eval.return_value = [1]
 
@@ -493,7 +539,10 @@ class TestPurgeApiKeysRoute:
         )
 
         assert result.window == RetentionWindow.ONE_YEAR
-        assert result.removed == 1
+        # The shared session may still hold the dead keys the refused purges
+        # above left in place; every one of them is removed now.
+        assert result.removed >= 1
+        assert db_session.get(ApiKey, dead_id) is None
 
     def test_window_below_floor_returns_400(self, db_session, superuser) -> None:
         actor = fresh_user(db_session, superuser)

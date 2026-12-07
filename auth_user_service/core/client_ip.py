@@ -13,9 +13,12 @@ The **raw TCP peer decides trust**:
   ``TRUSTED_PROXY_COUNT``-th ``X-Forwarded-For`` entry from the right (each
   trusted proxy appends the peer it received the connection from; everything
   further left is client-supplied), and ``X-Forwarded-Proto`` sets the scheme;
-- any other peer is the client itself, whatever headers it sends. A container
-  on the API's network, or the image run without its proxy, can no longer
-  rotate ``X-Forwarded-For`` for a fresh per-IP budget;
+- any other peer is the client itself, whatever headers it sends, so it can no
+  longer rotate ``X-Forwarded-For`` for a fresh per-IP budget. That holds for a
+  container on the API's network only when ``TRUSTED_PROXY_IPS`` is narrowed to
+  the proxy's own address: the default, ``172.16.0.0/12``, covers every Docker
+  bridge network. The maintained compose stacks pin Traefik to ``172.16.0.2``
+  and trust only that address;
 - a chain shorter than ``TRUSTED_PROXY_COUNT``, or an entry that is not an IP
   address, also falls back to the peer.
 

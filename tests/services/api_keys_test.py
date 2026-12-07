@@ -884,7 +884,64 @@ class TestPurgeDeadApiKeys:
             "actor_role",
             "batch_size",
             "now",
+            "authorize",
         }
+
+    def test_authorize_runs_before_every_batch_and_supplies_the_audit_role(
+        self, db_session, sample_user
+    ):
+        """S1D, N89: the actor is re-decided inside every committed batch, and
+        the maintenance row records the locked role, never the token's."""
+        now = datetime.now(timezone.utc)
+        for _ in range(3):
+            db_session.add(
+                _revoked_key(sample_user, updated_at=now - timedelta(days=400))
+            )
+        db_session.commit()
+        authorize = MagicMock(return_value=RoleType.SUPERADMIN)
+
+        result = purge_dead_api_keys(
+            db_session,
+            window=RetentionWindow.ONE_YEAR,
+            actor_user_id=sample_user.id,
+            actor_role=RoleType.ADMIN,
+            batch_size=2,
+            now=now,
+            authorize=authorize,
+        )
+
+        assert result.removed == 3
+        # two batches (2 + 1 rows), then once more for the maintenance row
+        assert authorize.call_count == 3
+        row = db_session.exec(
+            select(PrivilegedActionAudit).where(
+                col(PrivilegedActionAudit.actor_user_id) == sample_user.id,
+                col(PrivilegedActionAudit.table_name) == ApiKey.__tablename__,
+            )
+        ).one()
+        assert row.actor_role == RoleType.SUPERADMIN
+
+    def test_refused_authorize_deletes_nothing(self, db_session, sample_user):
+        now = datetime.now(timezone.utc)
+        dead = _revoked_key(sample_user, updated_at=now - timedelta(days=400))
+        db_session.add(dead)
+        db_session.commit()
+        dead_id = dead.id
+
+        class Refused(Exception):
+            pass
+
+        with pytest.raises(Refused):
+            purge_dead_api_keys(
+                db_session,
+                window=RetentionWindow.ONE_YEAR,
+                actor_user_id=sample_user.id,
+                actor_role=RoleType.SUPERADMIN,
+                now=now,
+                authorize=MagicMock(side_effect=Refused()),
+            )
+        db_session.rollback()
+        assert db_session.get(ApiKey, dead_id) is not None
 
 
 class TestCreationCapExcludesExpiredKeys:
