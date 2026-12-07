@@ -274,7 +274,7 @@ Alert rules in `prometheus/alerts.yml` cover API key rate-limit ratios and flush
 | `RATE_LIMIT_FAILURE_MODE` | `fail_closed` | Redis outage → 503 on rate-limited endpoints |
 | `ACCESS_REVOCATION_FAILURE_MODE` | `fail_closed` | Redis outage → tokens not accepted |
 | `TRUSTED_PROXY_COUNT` | `1` | Trusted proxy hops for real client IP extraction. Set to `0` if no proxy. |
-| `TRUSTED_PROXY_IPS` | `172.16.0.0/12` | Peers whose forwarded headers are trusted; any other peer is the client. Same chain as `TRUSTED_PROXY_COUNT`; `*` is refused. |
+| `TRUSTED_PROXY_IPS` | `172.16.0.2/32` | Peers whose forwarded headers are trusted; any other peer is the client. Same chain as `TRUSTED_PROXY_COUNT`; `*` is refused. Traefik's pinned address (`ipv4_address` in `docker-compose.yml`), so a sibling container cannot forge its client IP; the code default, `172.16.0.0/12`, trusts every Docker bridge. |
 | `METRICS_ENABLED` | `true` | Exposes `/user/metrics` for Prometheus |
 | `TOKEN_ISSUER` | `https://auth.example.com` | `iss` claim; must be identical in every consumer. Required when `TOKEN_STRICT_VALIDATION=true` |
 | `TOKEN_AUDIENCE` | `https://api.example.com` | `aud` claim; must be identical in every consumer. Required when `TOKEN_STRICT_VALIDATION=true` |

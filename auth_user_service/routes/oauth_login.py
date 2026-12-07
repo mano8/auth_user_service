@@ -48,7 +48,6 @@ _AUTH_CODE_PAYLOAD_MAX = 16384
 _PAYLOAD_PRIVATE_FIELDS = frozenset({"code_challenge", "refresh_token"})
 # The Google sign-in cookies, with the attributes the callback used to set.
 _SECURE_COOKIE = settings.ENVIRONMENT != "local"
-_ACCESS_COOKIE_MAX_AGE = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
 _REFRESH_COOKIE_MAX_AGE = settings.REFRESH_TOKEN_COOKIE_EXPIRE_SECONDS
 
 
@@ -262,24 +261,19 @@ def _pop_auth_code_payload(redis: object, code: str) -> dict:
 
 
 def _set_google_cookies(response: Response, payload: dict) -> None:
-    """Set the ``access_token`` and ``refresh_token`` cookies of a Google login.
+    """Set the ``refresh_token`` cookie of a Google login.
 
-    Google sign-in sets its cookies here, on the exchange's response, and not
+    Google sign-in sets its cookie here, on the exchange's response, and not
     on the callback's top-level redirect (S1F, ``N97``): the exchange is a
-    request the client orders with its other cookie-changing requests. A
-    payload stored by an earlier version carries no refresh token (its
-    callback already set the cookie), so only what is present is set.
+    request the client orders with its other cookie-changing requests. The
+    cookie carries the password login's attributes (``HttpOnly``,
+    ``SameSite=Strict``, ``Secure`` outside ``local``): the exchange is a
+    request of the client, not a cross-site navigation, so nothing needs
+    ``Lax`` (S1G, ``N128``). The access token travels in the body only, as
+    for a password login; no route reads an access-token cookie. A payload
+    stored by an earlier version carries no refresh token (its callback
+    already set the cookie), so it sets nothing.
     """
-    access_token = payload.get("access_token")
-    if isinstance(access_token, str) and access_token:
-        response.set_cookie(
-            key="access_token",
-            value=access_token,
-            httponly=True,
-            secure=_SECURE_COOKIE,
-            samesite="lax",
-            max_age=_ACCESS_COOKIE_MAX_AGE,
-        )
     refresh_token = payload.get("refresh_token")
     if isinstance(refresh_token, str) and refresh_token:
         response.set_cookie(
@@ -287,7 +281,7 @@ def _set_google_cookies(response: Response, payload: dict) -> None:
             value=refresh_token,
             httponly=True,
             secure=_SECURE_COOKIE,
-            samesite="lax",
+            samesite="strict",
             max_age=_REFRESH_COOKIE_MAX_AGE,
         )
 
@@ -305,8 +299,8 @@ async def exchange_auth_code(
     endpoint atomically pops the code from Redis (GETDEL) and verifies the
     extension-supplied PKCE ``code_verifier`` against the challenge that was
     bound to the code at login-initiation time. Only then does it set the
-    ``access_token`` and ``refresh_token`` cookies (S1F); the body is the
-    payload without its challenge and refresh token. It touches no database.
+    ``refresh_token`` cookie (S1F, S1G); the body is the payload without its
+    challenge and refresh token. It touches no database.
 
     Rate-limited to 10 requests/minute per client IP to prevent Redis
     amplification from probe traffic.

@@ -31,7 +31,10 @@ revoke API keys, key creation is serialized with them, and the fleet-wide
 remediation reaches every account (`S1E`, findings `N71`, `N78`, `N79`).
 Every session writer is serialized on the account's row lock, and Google
 sign-in sets its cookies when the code is exchanged rather than on the callback
-redirect (`S1F`, findings `N97`, `N98`). No
+redirect (`S1F`, findings `N97`, `N98`). The API-key purge joins the sensitive
+routes, every maintained stack trusts only its own proxy, the env templates
+document every setting, and Google's refresh cookie matches the password
+login's (`S1G`, findings `N125`–`N128`). No
 route is added and `CONTRACT_VERSION` stays
 `"2.0"`. `PATCH /profile/update/me/` gains one optional request field,
 `current_password`. One table, `auth_identity_block`, and one nullable column,
@@ -222,8 +225,14 @@ so they can be applied ahead of the rollout.
   previous session still in flight in another tab could overwrite the new
   cookie. The redirect now sets no cookie. The one-time code's payload (Redis,
   single use, 60 s) carries the refresh token as well, and `POST
-  /google-api/exchange/` sets both cookies on its own response, with the same
-  attributes as before.
+  /google-api/exchange/` sets the refresh cookie on its own response.
+- **Google sign-in's refresh cookie matches the password login's** (`N128`).
+  The Google path set `refresh_token` with `SameSite=Lax`, where the password
+  login and refresh use `Strict`, and also set an `access_token` cookie that no
+  route reads, against the rule that an access token is never stored in a
+  cookie. The exchange now sets only `refresh_token`, with `HttpOnly`,
+  `SameSite=Strict`, `Secure` outside `local`, and the same `Max-Age`; the
+  access token stays in the response body.
 - **Re-authentication is throttled** (`N26`). `PATCH /profile/update/me/`
   (email change) and `PATCH /profile/me/password/` ran the `current_password`
   check unthrottled, so a stolen session could guess the password at hash
@@ -252,7 +261,20 @@ so they can be applied ahead of the rollout.
   client is then the `TRUSTED_PROXY_COUNT`-th entry from the right. Uvicorn
   starts with `--no-proxy-headers`. **A deployment whose proxy is outside
   `172.16.0.0/12` must add the proxy's address to `TRUSTED_PROXY_IPS`, or every
-  client shares the proxy's rate-limit budget.**
+  client shares the proxy's rate-limit budget.** The default still covers every
+  Docker bridge network, so a container on the API's network stays a trusted
+  peer until `TRUSTED_PROXY_IPS` is narrowed to the proxy's own address. Every
+  maintained stack now does that: Traefik is pinned to `172.16.0.2`
+  (`ipv4_address`; dynamic addresses come from `ip_range: 172.16.1.0/24`), and
+  `auth.env` sets `TRUSTED_PROXY_IPS=172.16.0.2/32`.
+- **The API-key purge is a sensitive route** (`N89`). `POST
+  /security/api-keys/purge` took the caller's role from the token's claims and
+  ran without the freshness decision, so a superadmin token that was
+  superseded, revoked, or demoted could still delete dead key rows (forensic
+  records) until it expired in `hybrid` and `stateless`. Like the audit-log
+  purge, it now refuses a stale token (`401`), re-decides the caller under its
+  row lock before every batch (`401`/`403`, nothing more deleted), and records
+  the stored role in its maintenance row.
 - **The email and the password can no longer change in one request**
   (contract decision 9). For any actor and any target role, superusers and
   self-edits included, `PATCH /users/update/{user_id}/` answers
@@ -273,13 +295,16 @@ so they can be applied ahead of the rollout.
 
 ### Changed
 
-- **Behavior change: Google sign-in cookies arrive on the exchange.** The
+- **Behavior change: Google sign-in's cookie arrives on the exchange.** The
   `oauth-callback` redirect no longer sets `access_token` or `refresh_token`;
-  `POST /google-api/exchange/` sets both. Its JSON body is unchanged: the
-  refresh token is stripped from it, as the `code_challenge` already was. A
-  client stores the cookies only when it sends the exchange with credentials,
-  as the published `astro-auth-m8` client does (`credentials: "include"`). A
-  client that never called the exchange got no tokens before either.
+  `POST /google-api/exchange/` sets `refresh_token` (`SameSite=Strict`, like
+  the password login) and no `access_token` cookie: the access token is in
+  the JSON body, as before. The body is otherwise unchanged: the refresh
+  token is stripped from it, as the `code_challenge` already was. A client
+  stores the cookie only when it sends the exchange with credentials, as the
+  published `astro-auth-m8` client does (`credentials: "include"`). A client
+  that never called the exchange got no tokens before either. No shipped
+  client or service reads an `access_token` cookie.
 - **Behavior change: integrations must create new API keys after their owner
   changes the password or the email**, or an administrator does it for them.
   Revoked keys are not restored.
@@ -383,6 +408,18 @@ so they can be applied ahead of the rollout.
 - `vault_dev_m8/auth.env.example`: the commented `GOOGLE_OAUTH_REDIRECT_URI`
   was an `http` URL, which the stack's `ENVIRONMENT=staging` refuses at
   startup. It is now the stack's `https` callback, with the rule beside it.
+- The other local `auth.env.example` files gave the Google callback as
+  `/api/v1/google-auth/oauth-callback/`, but those stacks mount the service
+  under `API_PREFIX=/user`, and Traefik routes `/api` to its own dashboard. The
+  example is now `http://localhost:8000/user/google-auth/oauth-callback/`.
+- Env templates: `LOGIN_IP_RATE_LIMIT_REQUESTS` and
+  `API_KEY_INTROSPECTION_ANTIABUSE_PER_MINUTE` are documented in every
+  `auth.env` template and the README. The production templates gain the rate
+  limits, the Redis TLS keys, and the Google block (with the mandatory
+  `https` callback), and
+  `vault_dev_m8/auth.env.prod_example` gains the hardened production posture
+  it lacked: `STRICT_PRODUCTION_MODE`, `ALLOWED_HOSTS`, `SESSION_COOKIE_SECURE`,
+  the fail-closed degradation policy, proxy trust, and the event stream.
 
 ### Added
 
@@ -422,7 +459,8 @@ so they can be applied ahead of the rollout.
 - `PATCH /profile/update/me/` request field `current_password` (optional,
   8–128 characters, never stored).
 - Setting `TRUSTED_PROXY_IPS` (comma-separated CIDRs or IPs, default
-  `172.16.0.0/12`), documented in every `auth.env.example`.
+  `172.16.0.0/12`), set to the pinned Traefik address (`172.16.0.2/32`) in
+  every maintained stack's `auth.env` template.
 - Test layer `redis_integration` (a real Redis container with the stacks' own
   ACL; `pytest -m redis_integration tests/integration/redis`), excluded from
   the default run like Layer B: limiter TTLs, fault injection, and concurrent
