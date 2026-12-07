@@ -24,7 +24,7 @@ httpx>=0.28.1
 
 google-auth>=2.56.3
 requests>=2.34.2
-auth-sdk-m8>=3.3.0,<4.0.0
+auth-sdk-m8>=3.4.0,<4.0.0
 
 # Optional observability (required when METRICS_ENABLED=true)
 prometheus-client>=0.26.0
