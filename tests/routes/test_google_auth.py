@@ -10,17 +10,26 @@ import pytest
 from fastapi import HTTPException
 from httpx import HTTPError as HTTPXError
 
-from auth_user_service.routes.google_auth import (
+from auth_user_service.routes.oauth import (
     _REFUSAL_DETAIL,
-    GoogleLogin,
+    OAuthLogin,
     _build_auth_code_payload,
     _get_oauth_session,
     _inc_oauth_metric,
-    _lock_google_owner,
+    _lock_owner,
     _perform_oauth_exchange,
-    _resolve_google_user,
+    _resolve_user,
     _success_redirect,
-    google_auth_callback,
+)
+from auth_user_service.routes.google_auth import google_auth_callback
+from tests.utils.oauth import empty_registry, google_adapter, google_registry
+
+from auth_user_service.routes.oauth import _CallbackContext
+from auth_user_service.schemas.google import OAuthGoogleToken
+from auth_user_service.services.oauth_providers import ProviderLogin
+from auth_user_service.services.oauth_providers.google import (
+    google_identity,
+    google_tokens,
 )
 from auth_user_service.services.google_identity import (
     GoogleLoginRefusal,
@@ -46,16 +55,22 @@ def _mock_oauth_session_data() -> dict:
     }
 
 
-def _mock_oauth_token() -> MagicMock:
-    m = MagicMock()
-    m.expires_in = 3600
-    m.access_token = "google_access_token"
-    m.refresh_token = "google_refresh_token"
-    m.email = "test@example.com"
-    m.email_verified = True
-    m.user_id = "google-uid-123"
-    m.name = "Test User"
-    return m
+def _mock_oauth_token() -> OAuthGoogleToken:
+    return OAuthGoogleToken(
+        expires_in=3600,
+        access_token="google_access_token",
+        refresh_token="google_refresh_token",
+        email="test@example.com",
+        email_verified=True,
+        user_id="google-uid-123",
+        name="Test User",
+    )
+
+
+def _mock_provider_login() -> ProviderLogin:
+    """What the Google adapter makes of :func:`_mock_oauth_token` (C4)."""
+    token = _mock_oauth_token()
+    return ProviderLogin(identity=google_identity(token), tokens=google_tokens(token))
 
 
 # ---------------------------------------------------------------------------
@@ -66,9 +81,7 @@ def _mock_oauth_token() -> MagicMock:
 class TestGetOauthSession:
     def test_missing_state_raises_400(self) -> None:
         redis = MagicMock()
-        with patch(
-            "auth_user_service.routes.google_auth.OAuthSessionStore"
-        ) as mock_store:
+        with patch("auth_user_service.routes.oauth.OAuthSessionStore") as mock_store:
             mock_store.return_value.get.return_value = None
             with pytest.raises(HTTPException) as exc:
                 _get_oauth_session(redis, "bad-state")
@@ -77,9 +90,7 @@ class TestGetOauthSession:
     def test_valid_state_returns_parsed_dict(self) -> None:
         redis = MagicMock()
         payload = _mock_oauth_session_data()
-        with patch(
-            "auth_user_service.routes.google_auth.OAuthSessionStore"
-        ) as mock_store:
+        with patch("auth_user_service.routes.oauth.OAuthSessionStore") as mock_store:
             mock_store.return_value.get.return_value = json.dumps(payload)
             result = _get_oauth_session(redis, "valid-state")
         assert result["pkce_verifier"] == "verifier123"
@@ -87,7 +98,7 @@ class TestGetOauthSession:
 
 
 # ---------------------------------------------------------------------------
-# _resolve_google_user (wiring; identity-binding rules are proven against a
+# _resolve_user (wiring; identity-binding rules are proven against a
 # real database in tests/security/test_google_identity_binding.py)
 # ---------------------------------------------------------------------------
 
@@ -96,29 +107,29 @@ class TestResolveGoogleUser:
     def test_resolved_user_is_returned(self) -> None:
         user = MagicMock()
         with patch(
-            "auth_user_service.routes.google_auth.GoogleIdentityController.resolve",
+            "auth_user_service.routes.oauth.OAuthIdentityController.resolve",
             return_value=user,
         ):
-            assert _resolve_google_user(MagicMock(), _mock_oauth_token()) is user
+            assert _resolve_user(MagicMock(), _mock_provider_login()) is user
 
     def test_refusal_becomes_generic_400_with_metric(self) -> None:
         user_id = uuid.uuid4()
         with (
             patch(
-                "auth_user_service.routes.google_auth.GoogleIdentityController.resolve",
+                "auth_user_service.routes.oauth.OAuthIdentityController.resolve",
                 side_effect=GoogleLoginRefused(GoogleLoginRefusal.INACTIVE, user_id),
             ),
-            patch("auth_user_service.routes.google_auth._inc_oauth_metric") as metric,
+            patch("auth_user_service.routes.oauth._inc_oauth_metric") as metric,
         ):
             with pytest.raises(HTTPException) as exc:
-                _resolve_google_user(MagicMock(), _mock_oauth_token())
+                _resolve_user(MagicMock(), _mock_provider_login())
         assert exc.value.status_code == 400
         assert exc.value.detail == _REFUSAL_DETAIL
-        metric.assert_called_once_with("refused_inactive")
+        metric.assert_called_once_with("refused_inactive", "google")
 
 
 # ---------------------------------------------------------------------------
-# _lock_google_owner — the binding re-checked under the row lock (S1F)
+# _lock_owner — the binding re-checked under the row lock (S1F)
 # ---------------------------------------------------------------------------
 
 
@@ -127,54 +138,52 @@ class TestLockGoogleOwner:
         owner = MagicMock()
         with (
             patch(
-                "auth_user_service.routes.google_auth.lock_session_owner",
+                "auth_user_service.routes.oauth.lock_session_owner",
                 return_value=owner,
             ) as lock,
             patch(
-                "auth_user_service.routes.google_auth.GoogleIdentityController"
-                ".confirm_locked"
+                "auth_user_service.routes.oauth.OAuthIdentityController.confirm_locked"
             ) as confirm,
         ):
             session = MagicMock()
             user_id = uuid.uuid4()
-            assert _lock_google_owner(session, user_id, "sub-1") is owner
+            assert _lock_owner(session, user_id, "google", "sub-1") is owner
         lock.assert_called_once_with(session, user_id, from_new_snapshot=True)
-        confirm.assert_called_once_with(session, owner.user, "sub-1")
+        confirm.assert_called_once_with(session, owner.user, "google", "sub-1")
 
     def test_a_vanished_row_is_the_generic_refusal(self) -> None:
         session = MagicMock()
         with (
             patch(
-                "auth_user_service.routes.google_auth.lock_session_owner",
+                "auth_user_service.routes.oauth.lock_session_owner",
                 return_value=None,
             ),
-            patch("auth_user_service.routes.google_auth._inc_oauth_metric") as metric,
+            patch("auth_user_service.routes.oauth._inc_oauth_metric") as metric,
         ):
             with pytest.raises(HTTPException) as exc:
-                _lock_google_owner(session, uuid.uuid4(), "sub-1")
+                _lock_owner(session, uuid.uuid4(), "google", "sub-1")
         assert exc.value.status_code == 400
         assert exc.value.detail == _REFUSAL_DETAIL
-        metric.assert_called_once_with("refused_account_changed")
+        metric.assert_called_once_with("refused_account_changed", "google")
         session.rollback.assert_called_once()
 
     def test_a_refused_recheck_rolls_back_and_answers_generically(self) -> None:
         session = MagicMock()
         with (
             patch(
-                "auth_user_service.routes.google_auth.lock_session_owner",
+                "auth_user_service.routes.oauth.lock_session_owner",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.google_auth.GoogleIdentityController"
-                ".confirm_locked",
+                "auth_user_service.routes.oauth.OAuthIdentityController.confirm_locked",
                 side_effect=GoogleLoginRefused(GoogleLoginRefusal.BLOCKED),
             ),
-            patch("auth_user_service.routes.google_auth._inc_oauth_metric") as metric,
+            patch("auth_user_service.routes.oauth._inc_oauth_metric") as metric,
         ):
             with pytest.raises(HTTPException) as exc:
-                _lock_google_owner(session, uuid.uuid4(), "sub-1")
+                _lock_owner(session, uuid.uuid4(), "google", "sub-1")
         assert exc.value.detail == _REFUSAL_DETAIL
-        metric.assert_called_once_with("refused_blocked")
+        metric.assert_called_once_with("refused_blocked", "google")
         session.rollback.assert_called_once()
 
 
@@ -200,16 +209,12 @@ class TestSuccessRedirect:
 
 class TestIncOauthMetric:
     def test_no_metrics_object_is_noop(self) -> None:
-        with patch(
-            "auth_user_service.routes.google_auth._get_metrics", return_value=None
-        ):
+        with patch("auth_user_service.routes.oauth._get_metrics", return_value=None):
             _inc_oauth_metric("success")  # must not raise
 
     def test_increments_counter(self) -> None:
         mock_m = MagicMock()
-        with patch(
-            "auth_user_service.routes.google_auth._get_metrics", return_value=mock_m
-        ):
+        with patch("auth_user_service.routes.oauth._get_metrics", return_value=mock_m):
             _inc_oauth_metric("failed")
         mock_m.oauth_attempts_total.labels.assert_called_once_with(
             provider="google", result="failed"
@@ -225,8 +230,8 @@ def _login(
     full_name: str | None = "Test User",
     avatar: str | None = None,
     email: str | None = "test@example.com",
-) -> GoogleLogin:
-    return GoogleLogin(
+) -> OAuthLogin:
+    return OAuthLogin(
         access_token="tok",
         refresh_token="refresh-tok",
         jti="jti-1",
@@ -236,7 +241,7 @@ def _login(
     )
 
 
-def _payload_user(login: GoogleLogin) -> dict:
+def _payload_user(login: OAuthLogin) -> dict:
     _, payload_json = _build_auth_code_payload(
         login, access_delta=timedelta(hours=1), code_challenge="challenge"
     )
@@ -296,9 +301,9 @@ class TestBuildAuthCodePayload:
 
     def test_http_avatar_only_on_a_local_issuer(self) -> None:
         url = "http://localhost:8000/a.png"
-        with patch("auth_user_service.routes.google_auth._ALLOW_HTTP_AVATAR", False):
+        with patch("auth_user_service.routes.oauth._ALLOW_HTTP_AVATAR", False):
             assert _payload_user(_login(avatar=url))["avatar"] is None
-        with patch("auth_user_service.routes.google_auth._ALLOW_HTTP_AVATAR", True):
+        with patch("auth_user_service.routes.oauth._ALLOW_HTTP_AVATAR", True):
             assert _payload_user(_login(avatar=url))["avatar"] == url
 
     def test_email_is_normalized(self) -> None:
@@ -324,30 +329,31 @@ async def _run_exchange(*, is_stateless: bool, opened: object = None):
     login = _login()
     with (
         patch(
-            "auth_user_service.routes.google_auth.OAuthController"
-            ".get_google_access_token",
+            "auth_user_service.services.oauth.OAuthController.get_google_access_token",
             new_callable=AsyncMock,
             return_value=_mock_oauth_token(),
         ),
         patch(
-            "auth_user_service.routes.google_auth._open_google_session",
+            "auth_user_service.routes.oauth._open_oauth_session",
             side_effect=opened or (lambda session, token: login),
         ) as open_session,
-        patch("auth_user_service.routes.google_auth.AuthCodeStore") as code_store,
-        patch("auth_user_service.routes.google_auth.OAuthSessionStore") as oauth_store,
-        patch("auth_user_service.routes.google_auth.RedisRefreshStore") as refresh,
-        patch("auth_user_service.routes.google_auth.settings") as mock_cfg,
+        patch("auth_user_service.routes.oauth.AuthCodeStore") as code_store,
+        patch("auth_user_service.routes.oauth.OAuthSessionStore") as oauth_store,
+        patch("auth_user_service.routes.oauth.RedisRefreshStore") as refresh,
+        patch("auth_user_service.routes.oauth.settings") as mock_cfg,
     ):
         mock_cfg.is_stateless = is_stateless
         mock_cfg.ACCESS_TOKEN_EXPIRE_MINUTES = 60
         response = await _perform_oauth_exchange(
             MagicMock(),
             MagicMock(),
+            google_adapter("https://example.com/cb"),
             "code",
-            "verifier",
-            "https://example.com/cb",
-            "chrome-extension://abc/cb.html",
-            "challenge",
+            _CallbackContext(
+                code_verifier="verifier",
+                redirect_target="chrome-extension://abc/cb.html",
+                code_challenge="challenge",
+            ),
             "state-1",
         )
     return response, open_session, code_store, oauth_store, refresh
@@ -407,10 +413,11 @@ class TestGoogleAuthCallback:
     @pytest.mark.anyio
     async def test_redis_unavailable_raises_503(self) -> None:
         with patch(
-            "auth_user_service.routes.google_auth.get_redis_client", return_value=None
+            "auth_user_service.routes.oauth.get_redis_client", return_value=None
         ):
             with pytest.raises(HTTPException) as exc:
                 await google_auth_callback(
+                    registry=google_registry(),
                     session=MagicMock(),
                     code="code",
                     state="state",
@@ -422,16 +429,17 @@ class TestGoogleAuthCallback:
         """HTTPException from _get_oauth_session → re-raised as-is."""
         with (
             patch(
-                "auth_user_service.routes.google_auth.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.google_auth._get_oauth_session",
+                "auth_user_service.routes.oauth._get_oauth_session",
                 side_effect=HTTPException(400, "Invalid or expired state parameter"),
             ),
         ):
             with pytest.raises(HTTPException) as exc:
                 await google_auth_callback(
+                    registry=google_registry(),
                     session=MagicMock(),
                     code="code",
                     state="bad-state",
@@ -443,16 +451,17 @@ class TestGoogleAuthCallback:
         """Non-HTTP exception in session lookup → wrapped as 400."""
         with (
             patch(
-                "auth_user_service.routes.google_auth.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.google_auth._get_oauth_session",
+                "auth_user_service.routes.oauth._get_oauth_session",
                 side_effect=ValueError("corrupt json"),
             ),
         ):
             with pytest.raises(HTTPException) as exc:
                 await google_auth_callback(
+                    registry=google_registry(),
                     session=MagicMock(),
                     code="code",
                     state="state",
@@ -470,23 +479,24 @@ class TestGoogleAuthCallback:
         }
         with (
             patch(
-                "auth_user_service.routes.google_auth.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.google_auth._get_oauth_session",
+                "auth_user_service.routes.oauth._get_oauth_session",
                 return_value=session_data,
             ),
             patch(
-                "auth_user_service.routes.google_auth._perform_oauth_exchange",
+                "auth_user_service.routes.oauth._perform_oauth_exchange",
                 new_callable=AsyncMock,
                 side_effect=failure,
             ),
-            patch("auth_user_service.routes.google_auth._inc_oauth_metric"),
-            patch("auth_user_service.routes.google_auth.settings") as mock_cfg,
+            patch("auth_user_service.routes.oauth._inc_oauth_metric"),
+            patch("auth_user_service.routes.oauth.settings") as mock_cfg,
         ):
             mock_cfg.GOOGLE_OAUTH_REDIRECT_URI = "https://example.com/callback"
             return await google_auth_callback(
+                registry=google_registry(),
                 session=MagicMock(),
                 code="code",
                 state="state",
@@ -533,46 +543,46 @@ class TestGoogleAuthCallback:
         mock_response = MagicMock()
         with (
             patch(
-                "auth_user_service.routes.google_auth.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.google_auth._get_oauth_session",
+                "auth_user_service.routes.oauth._get_oauth_session",
                 return_value=_mock_oauth_session_data(),
             ),
             patch(
-                "auth_user_service.routes.google_auth._perform_oauth_exchange",
+                "auth_user_service.routes.oauth._perform_oauth_exchange",
                 new_callable=AsyncMock,
                 return_value=mock_response,
             ),
-            patch(
-                "auth_user_service.routes.google_auth._inc_oauth_metric"
-            ) as mock_metric,
-            patch("auth_user_service.routes.google_auth.settings") as mock_cfg,
+            patch("auth_user_service.routes.oauth._inc_oauth_metric") as mock_metric,
+            patch("auth_user_service.routes.oauth.settings") as mock_cfg,
         ):
             mock_cfg.GOOGLE_OAUTH_REDIRECT_URI = "https://example.com/callback"
             result = await google_auth_callback(
+                registry=google_registry(),
                 session=MagicMock(),
                 code="code",
                 state="state",
             )
         assert result is mock_response
-        mock_metric.assert_called_once_with("success")
+        mock_metric.assert_called_once_with("success", "google")
 
     @pytest.mark.anyio
     async def test_empty_redirect_uri_fails_closed_before_any_work(self) -> None:
         """Empty GOOGLE_OAUTH_REDIRECT_URI → 503; the request Host is never used (S1)."""
         with (
-            patch("auth_user_service.routes.google_auth.get_redis_client") as redis,
+            patch("auth_user_service.routes.oauth.get_redis_client") as redis,
             patch(
-                "auth_user_service.routes.google_auth._perform_oauth_exchange",
+                "auth_user_service.routes.oauth._perform_oauth_exchange",
                 new_callable=AsyncMock,
             ) as exchange,
-            patch("auth_user_service.routes.google_auth.settings") as mock_cfg,
+            patch("auth_user_service.routes.oauth.settings") as mock_cfg,
         ):
             mock_cfg.GOOGLE_OAUTH_REDIRECT_URI = ""
             with pytest.raises(HTTPException) as exc:
                 await google_auth_callback(
+                    registry=empty_registry(),
                     session=MagicMock(),
                     code="code",
                     state="state",

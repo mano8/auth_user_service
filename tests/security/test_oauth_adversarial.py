@@ -18,6 +18,7 @@ from fastapi import HTTPException
 import pytest
 
 from auth_user_service.routes.google_auth import google_auth_callback
+from tests.utils.oauth import google_registry
 
 
 @pytest.fixture
@@ -76,11 +77,10 @@ def _make_oauth_mocks():
 async def test_redis_down_at_callback_raises_503():
     """Redis unavailable when callback fires → 503, not 500 or crash."""
     mock_session = MagicMock()
-    with patch(
-        "auth_user_service.routes.google_auth.get_redis_client", return_value=None
-    ):
+    with patch("auth_user_service.routes.oauth.get_redis_client", return_value=None):
         with pytest.raises(HTTPException) as exc_info:
             await google_auth_callback(
+                registry=google_registry(),
                 session=mock_session,
                 code="auth-code",
                 state="some-state",
@@ -103,16 +103,17 @@ async def test_unknown_state_raises_400():
 
     with (
         patch(
-            "auth_user_service.routes.google_auth.get_redis_client",
+            "auth_user_service.routes.oauth.get_redis_client",
             return_value=mock_redis,
         ),
         patch(
-            "auth_user_service.routes.google_auth.OAuthSessionStore",
+            "auth_user_service.routes.oauth.OAuthSessionStore",
             return_value=mock_store,
         ),
     ):
         with pytest.raises(HTTPException) as exc_info:
             await google_auth_callback(
+                registry=google_registry(),
                 session=mock_session,
                 code="auth-code",
                 state="bogus-state",
@@ -130,16 +131,17 @@ async def test_replay_second_callback_raises_400():
 
     with (
         patch(
-            "auth_user_service.routes.google_auth.get_redis_client",
+            "auth_user_service.routes.oauth.get_redis_client",
             return_value=mock_redis,
         ),
         patch(
-            "auth_user_service.routes.google_auth.OAuthSessionStore",
+            "auth_user_service.routes.oauth.OAuthSessionStore",
             return_value=mock_store,
         ),
     ):
         with pytest.raises(HTTPException) as exc_info:
             await google_auth_callback(
+                registry=google_registry(),
                 session=mock_session,
                 code="auth-code",
                 state="already-used-state",
@@ -157,16 +159,17 @@ async def test_expired_state_raises_400():
 
     with (
         patch(
-            "auth_user_service.routes.google_auth.get_redis_client",
+            "auth_user_service.routes.oauth.get_redis_client",
             return_value=mock_redis,
         ),
         patch(
-            "auth_user_service.routes.google_auth.OAuthSessionStore",
+            "auth_user_service.routes.oauth.OAuthSessionStore",
             return_value=mock_store,
         ),
     ):
         with pytest.raises(HTTPException) as exc_info:
             await google_auth_callback(
+                registry=google_registry(),
                 session=mock_session,
                 code="auth-code",
                 state="expired-state",
@@ -184,16 +187,17 @@ async def test_400_detail_mentions_state():
 
     with (
         patch(
-            "auth_user_service.routes.google_auth.get_redis_client",
+            "auth_user_service.routes.oauth.get_redis_client",
             return_value=mock_redis,
         ),
         patch(
-            "auth_user_service.routes.google_auth.OAuthSessionStore",
+            "auth_user_service.routes.oauth.OAuthSessionStore",
             return_value=mock_store,
         ),
     ):
         with pytest.raises(HTTPException) as exc_info:
             await google_auth_callback(
+                registry=google_registry(),
                 session=mock_session,
                 code="auth-code",
                 state="bad-state",
@@ -219,46 +223,46 @@ async def test_successful_oauth_registers_refresh_jti_in_allowlist():
 
     with (
         patch(
-            "auth_user_service.routes.google_auth.get_redis_client",
+            "auth_user_service.routes.oauth.get_redis_client",
             return_value=mock_redis,
         ),
         patch(
-            "auth_user_service.routes.google_auth.OAuthSessionStore",
+            "auth_user_service.routes.oauth.OAuthSessionStore",
             return_value=mock_session_store,
         ),
         patch(
-            "auth_user_service.routes.google_auth.AuthCodeStore",
+            "auth_user_service.routes.oauth.AuthCodeStore",
             return_value=mock_auth_code_store,
         ),
         patch(
-            "auth_user_service.routes.google_auth.OAuthController.get_google_access_token",
+            "auth_user_service.services.oauth.OAuthController.get_google_access_token",
             new_callable=AsyncMock,
             return_value=oauth_token,
         ),
         patch(
-            "auth_user_service.routes.google_auth._resolve_google_user",
+            "auth_user_service.routes.oauth._resolve_user",
             return_value=mock_user,
         ),
         patch(
-            "auth_user_service.routes.google_auth._lock_google_owner",
+            "auth_user_service.routes.oauth._lock_owner",
             return_value=MagicMock(user=mock_user),
         ),
         patch(
-            "auth_user_service.routes.google_auth.AuthController.create_auth_tokens",
+            "auth_user_service.routes.oauth.AuthController.create_auth_tokens",
             return_value=("access-tok", "refresh-tok", "test-jti-oauth"),
         ),
         patch(
-            "auth_user_service.routes.google_auth.AuthController.create_auth_session",
+            "auth_user_service.routes.oauth.AuthController.create_auth_session",
             return_value=session_data,
         ),
         patch(
-            "auth_user_service.routes.google_auth.RedisRefreshStore",
+            "auth_user_service.routes.oauth.RedisRefreshStore",
             return_value=mock_refresh_store,
         ),
         patch(
-            "auth_user_service.routes.google_auth.SessionController.purge_expired_sessions"
+            "auth_user_service.routes.oauth.SessionController.purge_expired_sessions"
         ),
-        patch("auth_user_service.routes.google_auth.settings") as mock_settings,
+        patch("auth_user_service.routes.oauth.settings") as mock_settings,
     ):
         mock_settings.TOKEN_MODE = "stateful"
         mock_settings.is_stateless = False
@@ -268,6 +272,7 @@ async def test_successful_oauth_registers_refresh_jti_in_allowlist():
         mock_settings.GOOGLE_OAUTH_REDIRECT_URI = "https://example.com/callback"
 
         await google_auth_callback(
+            registry=google_registry(),
             session=MagicMock(),
             code="auth-code",
             state="valid-state",
@@ -290,46 +295,46 @@ async def test_stateless_mode_skips_allowlist_registration():
 
     with (
         patch(
-            "auth_user_service.routes.google_auth.get_redis_client",
+            "auth_user_service.routes.oauth.get_redis_client",
             return_value=mock_redis,
         ),
         patch(
-            "auth_user_service.routes.google_auth.OAuthSessionStore",
+            "auth_user_service.routes.oauth.OAuthSessionStore",
             return_value=mock_session_store,
         ),
         patch(
-            "auth_user_service.routes.google_auth.AuthCodeStore",
+            "auth_user_service.routes.oauth.AuthCodeStore",
             return_value=mock_auth_code_store,
         ),
         patch(
-            "auth_user_service.routes.google_auth.OAuthController.get_google_access_token",
+            "auth_user_service.services.oauth.OAuthController.get_google_access_token",
             new_callable=AsyncMock,
             return_value=oauth_token,
         ),
         patch(
-            "auth_user_service.routes.google_auth._resolve_google_user",
+            "auth_user_service.routes.oauth._resolve_user",
             return_value=mock_user,
         ),
         patch(
-            "auth_user_service.routes.google_auth._lock_google_owner",
+            "auth_user_service.routes.oauth._lock_owner",
             return_value=MagicMock(user=mock_user),
         ),
         patch(
-            "auth_user_service.routes.google_auth.AuthController.create_auth_tokens",
+            "auth_user_service.routes.oauth.AuthController.create_auth_tokens",
             return_value=("access-tok", "refresh-tok", "jti-stateless"),
         ),
         patch(
-            "auth_user_service.routes.google_auth.AuthController.create_auth_session",
+            "auth_user_service.routes.oauth.AuthController.create_auth_session",
             return_value=session_data,
         ),
         patch(
-            "auth_user_service.routes.google_auth.RedisRefreshStore",
+            "auth_user_service.routes.oauth.RedisRefreshStore",
             return_value=mock_refresh_store,
         ),
         patch(
-            "auth_user_service.routes.google_auth.SessionController.purge_expired_sessions"
+            "auth_user_service.routes.oauth.SessionController.purge_expired_sessions"
         ),
-        patch("auth_user_service.routes.google_auth.settings") as mock_settings,
+        patch("auth_user_service.routes.oauth.settings") as mock_settings,
     ):
         mock_settings.TOKEN_MODE = "stateless"
         mock_settings.is_stateless = True
@@ -339,6 +344,7 @@ async def test_stateless_mode_skips_allowlist_registration():
         mock_settings.GOOGLE_OAUTH_REDIRECT_URI = "https://example.com/callback"
 
         await google_auth_callback(
+            registry=google_registry(),
             session=MagicMock(),
             code="auth-code",
             state="valid-state",

@@ -8,6 +8,10 @@ service implements (mirrored by ``@fa-m8/astro-auth-m8``'s ``compatibility``
 module), so they live in code, not env.
 """
 
+from typing import Optional
+
+from pydantic import Field
+
 from auth_sdk_m8.schemas.meta import ServiceContract, ServiceMeta
 
 from auth_user_service import __version__
@@ -25,13 +29,43 @@ CONTRACT_VERSION = "2.0"
 CONTRACT_RANGE = ">=2.0.0 <3.0.0"
 
 
-def build_service_meta() -> ServiceMeta:
+class IssuerServiceMeta(ServiceMeta):
+    """The issuer's ``/meta``: the shared fields plus its enabled OAuth providers.
+
+    ``oauth_providers`` lists provider **ids** only (C4), so a host shows a
+    sign-in button for what this issuer can do; no client id, callback URI or
+    other configuration is published.
+    """
+
+    oauth_providers: list[str] = Field(
+        default_factory=list,
+        description="Enabled OAuth provider ids, sorted (e.g. ['google']).",
+    )
+
+
+def build_service_meta(
+    oauth_providers: Optional[list[str]] = None,
+) -> IssuerServiceMeta:
     """Build the issuer's public ``ServiceMeta`` served at ``{API_PREFIX}/meta``.
 
-    Public + minimal: service/version/contract only — no build or internal data.
-    The service version tracks the package ``__version__``.
+    Public + minimal: service/version/contract and the enabled OAuth provider
+    ids — no build or internal data. The service version tracks the package
+    ``__version__``.
+
+    Args:
+        oauth_providers: The enabled provider ids; the configured registry's
+            when omitted.
     """
-    return ServiceMeta(
+    if oauth_providers is None:
+        # Imported here: the registry reads the settings, which this module
+        # must not need at import time.
+        from auth_user_service.services.oauth_providers import (
+            get_provider_registry,
+        )
+
+        oauth_providers = get_provider_registry().enabled_ids()
+    return IssuerServiceMeta(
+        oauth_providers=oauth_providers,
         service=SERVICE_NAME,
         version=__version__,
         api_version=API_VERSION,

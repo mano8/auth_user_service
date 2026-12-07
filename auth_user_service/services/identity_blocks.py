@@ -15,16 +15,20 @@ import uuid
 
 from sqlmodel import Session, col, delete, select
 
-from auth_sdk_m8.schemas.base import AuthProviderType
-
 from auth_user_service.db_models.identity_blocks import IdentityBlock
+from auth_user_service.db_models.provider import provider_value
 
 logger = logging.getLogger(__name__)
 
 
-def identity_digest(provider: AuthProviderType, subject: str) -> str:
-    """Return the SHA-256 hex digest that stands for one external identity."""
-    return hashlib.sha256(f"{provider.value}:{subject}".encode("utf-8")).hexdigest()
+def identity_digest(provider: str, subject: str) -> str:
+    """Return the SHA-256 hex digest that stands for one external identity.
+
+    *provider* is a provider id; an ``AuthProviderType`` member digests as its
+    value, so a Google block written before ``C4`` still matches.
+    """
+    key = f"{provider_value(provider)}:{subject}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 class IdentityBlockController:
@@ -34,7 +38,7 @@ class IdentityBlockController:
     def block(
         session: Session,
         *,
-        provider: AuthProviderType,
+        provider: str,
         subject: str,
         user_id: uuid.UUID,
     ) -> None:
@@ -48,13 +52,13 @@ class IdentityBlockController:
         if session.get(IdentityBlock, digest) is None:
             session.add(IdentityBlock(identity_digest=digest, user_id=user_id))
         logger.info(
-            "event=identity.blocked provider=%s user_id=%s", provider.value, user_id
+            "event=identity.blocked provider=%s user_id=%s",
+            provider_value(provider),
+            user_id,
         )
 
     @staticmethod
-    def is_blocked(
-        session: Session, *, provider: AuthProviderType, subject: str
-    ) -> bool:
+    def is_blocked(session: Session, *, provider: str, subject: str) -> bool:
         """Whether this identity carries a block marker."""
         return (
             session.get(IdentityBlock, identity_digest(provider, subject)) is not None

@@ -306,7 +306,7 @@ def delete_user(
             session=session,
             actor=current_user.evidence(),
             target_id=user_id,
-            block_google_identity=user_id != current_user.id,
+            block_oauth_identity=user_id != current_user.id,
         )
         # Best-effort push so consumers drop any cached state for the deleted
         # user; the account is already gone from the DB regardless of delivery.

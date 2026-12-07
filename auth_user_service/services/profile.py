@@ -74,7 +74,9 @@ def _authorize_email_change(
     The attempt is charged to the re-authentication throttle **before** the
     hash is verified (S1B): over the limit, no hash is computed.
     """
-    if db_user.provider == AuthProviderType.GOOGLE:
+    # An OAuth account's email is the provider's verified address; it has no
+    # password to re-authenticate with (any provider, C4).
+    if db_user.provider != AuthProviderType.PASSWORD:
         raise EmailChangeNotAllowed("email_change_not_allowed")
     if current_password is None:
         raise CurrentPasswordRequired("current_password_required")

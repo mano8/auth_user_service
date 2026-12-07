@@ -11,7 +11,6 @@ import hashlib
 import logging
 import secrets
 from typing import Final, Optional
-from urllib.parse import quote_plus
 
 from sqlmodel import Session, col, select
 
@@ -172,6 +171,9 @@ class AuthController:
     ) -> tuple[str, str, str]:
         """Return (oauth_url, state, pkce_verifier) for Google OAuth2 with PKCE.
 
+        Superseded by the Google adapter (C4): the routes now build the URL
+        through ``GoogleOAuthAdapter.login_url``; this keeps the same URL.
+
         The caller is responsible for assembling the OAuthSessionStore payload
         (which combines pkce_verifier with the client-supplied redirect_target
         and code_challenge) and storing it before redirecting the user.
@@ -183,29 +185,20 @@ class AuthController:
             raise HTTPException(
                 status_code=503, detail="Google OAuth is not configured."
             )
+        # Imported here: the adapter module imports this one.
+        from auth_user_service.services.oauth_providers.google import (
+            build_google_login_url,
+        )
+
         state = cls.create_state()
         code_verifier = cls.generate_code_verifier()
-        code_challenge = cls.generate_code_challenge(code_verifier)
-
-        params = {
-            "response_type": "code",
-            "client_id": settings.GOOGLE_CLIENT_ID.get_secret_value(),
-            "redirect_uri": redirect_uri,
-            "scope": "openid email profile",
-            "state": state,
-            "access_type": "offline",
-            "prompt": "consent",
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-        }
-        query = "&".join(
-            f"{k}={quote_plus(v)}" for k, v in params.items() if v is not None
+        url = build_google_login_url(
+            client_id=settings.GOOGLE_CLIENT_ID.get_secret_value(),
+            redirect_uri=redirect_uri or "",
+            state=state,
+            code_challenge=cls.generate_code_challenge(code_verifier),
         )
-        return (
-            f"https://accounts.google.com/o/oauth2/v2/auth?{query}",
-            state,
-            code_verifier,
-        )
+        return url, state, code_verifier
 
     @staticmethod
     def authenticate(*, session: Session, email: str, password: str) -> Optional[User]:

@@ -13,10 +13,14 @@ from sqlalchemy import Column
 from sqlmodel import Field, Relationship, SQLModel, Uuid
 
 from auth_sdk_m8.authorization import validate_privilege_claims
-from auth_sdk_m8.schemas.base import AuthProviderType, RoleType
+from auth_sdk_m8.schemas.base import AuthProviderType, ProviderId, RoleType
 from auth_sdk_m8.models.shared import TimestampMixin
 from auth_sdk_m8.utils.email import normalize_email
 from auth_user_service.core.db_utils import get_table_args, prefixed_tables
+from auth_user_service.db_models.provider import (
+    PROVIDER_ID_MAX_LENGTH,
+    ProviderIdType,
+)
 
 # Named DB check constraint enforcing the canonical role/flag invariant
 # ``is_superuser <=> role == SUPERADMIN``. SQLAlchemy persists the native enum
@@ -27,6 +31,11 @@ from auth_user_service.core.db_utils import get_table_args, prefixed_tables
 # passes on UNKNOWN); the CHECK rejects both non-NULL mismatch directions.
 _SUPERUSER_ROLE_CHECK_NAME = "ck_user_superuser_role_consistency"
 _SUPERUSER_ROLE_CHECK_SQL = "is_superuser = (role = 'SUPERADMIN')"
+
+# An external identity is bound per provider (C4): two providers' subject
+# spaces never share one namespace (GitHub's subjects are integers, Google's
+# are digit strings), so the same subject under two providers is two accounts.
+_PROVIDER_SUBJECT_UNIQUE_NAME = "uq_user_provider_oauth_user_id"
 
 # First authorization generation stamped on a new user (3.5.1). Defined here in
 # the dependency-free db_models layer and re-exported by
@@ -85,10 +94,12 @@ class UserBase(TimestampMixin, SQLModel):
     Shared fields for all User schemas.
     """
 
-    provider: AuthProviderType = Field(
-        default=AuthProviderType.PASSWORD,
+    provider: ProviderId = Field(
+        default=AuthProviderType.PASSWORD.value,
+        max_length=PROVIDER_ID_MAX_LENGTH,
+        sa_type=ProviderIdType,
         sa_column_kwargs={"nullable": False},
-        description="Authentication provider type",
+        description="Authentication provider id (an open set; see db_models.provider)",
     )
     email: EmailStr = Field(
         max_length=255,
@@ -140,7 +151,7 @@ class UserCreate(UserBase):
     Schema for creating a new user.
 
     - PASSWORD provider requires `password` and disallows `oauth_user_id`.
-    - GOOGLE provider requires `oauth_user_id` and disallows `password`.
+    - Every OAuth provider requires `oauth_user_id` and disallows `password`.
     """
 
     password: Optional[str] = Field(
@@ -160,7 +171,8 @@ class UserCreate(UserBase):
         """
         Validates fields based on the `provider`:
         - If PASSWORD, ensures `password` is provided and `oauth_user_id` is None.
-        - If GOOGLE, ensures `oauth_user_id` is provided and `password` is None.
+        - For any OAuth provider, ensures `oauth_user_id` is provided and
+          `password` is None.
         """
         if self.provider == AuthProviderType.PASSWORD:
             if not self.password:
@@ -186,13 +198,13 @@ class UserCreate(UserBase):
                     model=type(self),
                 )
 
-        if self.provider == AuthProviderType.GOOGLE:
+        if self.provider != AuthProviderType.PASSWORD:
             if not self.oauth_user_id:
                 raise ValidationError(  # type: ignore[call-arg]
                     [
                         {
                             "loc": ("oauth_user_id",),
-                            "msg": "oauth_user_id required for GOOGLE provider",
+                            "msg": "oauth_user_id required for an OAuth provider",
                             "type": "value_error.missing",
                         }
                     ],
@@ -203,7 +215,7 @@ class UserCreate(UserBase):
                     [
                         {
                             "loc": ("password",),
-                            "msg": "password must be None for GOOGLE provider",
+                            "msg": "password must be None for an OAuth provider",
                             "type": "value_error",
                         }
                     ],
@@ -297,7 +309,7 @@ class UserUpdate(SQLModel):
     oauth_user_id: Optional[str] = Field(
         default=None,
         max_length=256,
-        description="OAuth provider user ID (if provider=GOOGLE)",
+        description="OAuth provider user ID (if provider is an OAuth provider)",
     )
     role: Optional[RoleType] = Field(
         default=None,
@@ -311,7 +323,7 @@ class UserUpdate(SQLModel):
         "keys (never un-revoked on reactivation, 3.11). Applied only by the "
         "route-owned superuser-set transaction, never a bare field write.",
     )
-    provider: Optional[AuthProviderType] = None  # for validation context
+    provider: Optional[ProviderId] = None  # for validation context
 
     @field_validator("avatar", mode="before")
     @classmethod
@@ -324,7 +336,7 @@ class UserUpdate(SQLModel):
         """
         Ensures fields align with the `provider`:
         - PASSWORD provider disallows `oauth_user_id`.
-        - GOOGLE provider disallows `password`.
+        - Every OAuth provider disallows `password`.
         """
         if (
             self.provider == AuthProviderType.PASSWORD
@@ -341,12 +353,16 @@ class UserUpdate(SQLModel):
                 model=type(self),
             )
 
-        if self.provider == AuthProviderType.GOOGLE and self.password is not None:
+        if (
+            self.provider is not None
+            and self.provider != AuthProviderType.PASSWORD
+            and self.password is not None
+        ):
             raise ValidationError(  # type: ignore[call-arg]
                 [
                     {
                         "loc": ("password",),
-                        "msg": "Cannot set password on GOOGLE provider",
+                        "msg": "Cannot set password on an OAuth provider",
                         "type": "value_error",
                     }
                 ],
@@ -432,6 +448,9 @@ class User(UserBase, table=True):
             _SUPERUSER_ROLE_CHECK_SQL,
             name=_SUPERUSER_ROLE_CHECK_NAME,
         ),
+        sa.UniqueConstraint(
+            "provider", "oauth_user_id", name=_PROVIDER_SUBJECT_UNIQUE_NAME
+        ),
         get_table_args(),
     )
 
@@ -470,9 +489,9 @@ class User(UserBase, table=True):
         max_length=255,
         description="Bcrypt password hash",
     )
+    # Unique per provider only (``uq_user_provider_oauth_user_id``, C4).
     oauth_user_id: Optional[str] = Field(
         default=None,
-        unique=True,
         max_length=256,
         description="OAuth provider user ID",
     )

@@ -478,7 +478,7 @@ def delete_user_account(
     session: Session,
     actor: TokenEvidence,
     target_id: uuid.UUID,
-    block_google_identity: bool = False,
+    block_oauth_identity: bool = False,
     self_service: bool = False,
 ) -> None:
     """Hard-delete a user as the route-owned superuser-set transaction (3.5.3).
@@ -498,9 +498,10 @@ def delete_user_account(
     tombstone makes every token ever minted for the subject revoked (3.5.1).
     Self-service and admin deletion both run this one transaction (``D-j``).
 
-    ``block_google_identity`` is the admin decision to ban: for a GOOGLE
-    account it also records a block marker for its Google ``sub``, so the
-    identity cannot provision a new account until an audited unblock. A user
+    ``block_oauth_identity`` is the admin decision to ban: for an OAuth
+    account (any provider, C4) it also records a block marker for its
+    ``(provider, subject)``, so the identity cannot provision a new account
+    until an audited unblock. A user
     deleting their own account passes ``False`` and may come back.
 
     A single ``delete`` privileged-action audit row is written **in this
@@ -548,13 +549,14 @@ def delete_user_account(
         targets=targets,
     )
     if (
-        block_google_identity
-        and db_user.provider == AuthProviderType.GOOGLE
+        block_oauth_identity
+        and db_user.provider != AuthProviderType.PASSWORD
         and db_user.oauth_user_id
     ):
+        # Every OAuth identity is blocked the same way, Google's included (C4).
         IdentityBlockController.block(
             session,
-            provider=AuthProviderType.GOOGLE,
+            provider=db_user.provider,
             subject=db_user.oauth_user_id,
             user_id=db_user.id,
         )
