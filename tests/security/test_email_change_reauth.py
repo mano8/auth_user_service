@@ -30,6 +30,7 @@ from auth_user_service.services.profile import (
 from auth_user_service.services.role_admin import change_user_authorization
 from tests.conftest import TEST_PASSWORD
 from tests.security._reauth import RecordingGate
+from tests.utils.fresh import login_session
 
 pytestmark = pytest.mark.security
 
@@ -181,8 +182,7 @@ def test_admin_email_change_clears_verification_and_revokes(
 
     result = change_user_authorization(
         session=db_session,
-        actor_id=superuser.id,
-        actor_role=RoleType.SUPERADMIN,
+        actor=login_session(db_session, superuser),
         db_user=sample_user,
         user_in=UserUpdate(email=_new_email()),
     )
@@ -200,8 +200,7 @@ def test_admin_update_without_email_change_revokes_nothing(
 
     result = change_user_authorization(
         session=db_session,
-        actor_id=superuser.id,
-        actor_role=RoleType.SUPERADMIN,
+        actor=login_session(db_session, superuser),
         db_user=sample_user,
         user_in=UserUpdate(email=sample_user.email, full_name="Same Address"),
     )

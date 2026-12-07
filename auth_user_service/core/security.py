@@ -23,6 +23,8 @@ from cryptography.fernet import Fernet, MultiFernet
 from auth_sdk_m8.schemas.auth import TokenMinimalData, TokenAccessData, TokenSecret
 from auth_sdk_m8.core.security import ComSecurityHelper
 
+from auth_user_service.core.session_claims import SessionClaims
+
 
 class SecurityHelper(ComSecurityHelper):
     """
@@ -38,6 +40,7 @@ class SecurityHelper(ComSecurityHelper):
         issuer: Optional[str] = None,
         audience: Optional[str] = None,
         kid: Optional[str] = None,
+        session_claims: Optional[SessionClaims] = None,
     ) -> tuple[str, str]:
         """
         Create a JWT access token.
@@ -51,6 +54,7 @@ class SecurityHelper(ComSecurityHelper):
             audience: Optional ``aud`` claim embedded in the token.
             kid: Optional key ID embedded in the JWT ``kid`` header.
                 Required for JWKS-based key rotation with RS256/ES256.
+            session_claims: Optional issuer ``gen``/``sid`` claims (S1D).
 
         Returns:
             str:
@@ -66,6 +70,8 @@ class SecurityHelper(ComSecurityHelper):
         to_encode.update(
             {"exp": expire, "iat": now, "nbf": now, "jti": jti, "type": "access"}
         )
+        if session_claims is not None:
+            to_encode.update(session_claims.as_token_claims())
         if issuer:
             to_encode["iss"] = issuer
         if audience:
@@ -84,6 +90,7 @@ class SecurityHelper(ComSecurityHelper):
         expires_delta: timedelta,
         secrets: TokenSecret,
         jti: str | None = None,
+        session_claims: Optional[SessionClaims] = None,
     ) -> tuple[str, str]:
         """
         Create a JWT refresh token.
@@ -93,6 +100,7 @@ class SecurityHelper(ComSecurityHelper):
                 The subject for the token, typically a user identifier.
             expires_delta (timedelta):
                 The time duration after which the token expires.
+            session_claims: Optional issuer ``gen``/``sid`` claims (S1D).
 
         Returns:
             str:
@@ -103,6 +111,8 @@ class SecurityHelper(ComSecurityHelper):
             jti = str(uuid.uuid4())
         to_encode = data.model_dump()
         to_encode.update({"exp": expire, "jti": jti, "type": "refresh"})
+        if session_claims is not None:
+            to_encode.update(session_claims.as_token_claims())
         encoded_jwt = jwt.encode(
             to_encode,
             secrets.secret_key.get_secret_value(),

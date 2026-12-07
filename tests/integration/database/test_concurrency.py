@@ -51,6 +51,8 @@ from tests.integration.database._races import is_serialization_failure
 from tests.integration.database._factories import (
     issue_session,
     jti,
+    login_actor,
+    make_superuser,
     make_user,
     aware_utc,
 )
@@ -128,6 +130,10 @@ class TestLastSuperuserRace:
                 first = make_user(setup, role=RoleType.SUPERADMIN, is_superuser=True)
                 second = make_user(setup, role=RoleType.SUPERADMIN, is_superuser=True)
                 first_id, second_id = first.id, second.id
+                evidence = {
+                    first_id: login_actor(setup, first),
+                    second_id: login_actor(setup, second),
+                }
             revision_before = _policy_revision(clean_database)
 
             outcomes: list[str] = []
@@ -140,8 +146,7 @@ class TestLastSuperuserRace:
                     try:
                         change_user_authorization(
                             session=session,
-                            actor_id=user_id,
-                            actor_role=RoleType.SUPERADMIN,
+                            actor=evidence[user_id],
                             db_user=target,
                             user_in=UserUpdate(role=RoleType.READER),
                         )
@@ -210,6 +215,7 @@ class TestConcurrentLoginDuringDowngrade:
         with Session(clean_database) as setup:
             user = make_user(setup, role=RoleType.WRITER)
             user_id = user.id
+            admin = login_actor(setup, make_superuser(setup))
 
         minted_generation: Optional[int] = None
         # The in-flight login has already read the pre-downgrade owner.
@@ -223,8 +229,7 @@ class TestConcurrentLoginDuringDowngrade:
                 assert target is not None
                 change_user_authorization(
                     session=admin_session,
-                    actor_id=uuid.uuid4(),
-                    actor_role=RoleType.SUPERADMIN,
+                    actor=admin,
                     db_user=target,
                     user_in=UserUpdate(role=RoleType.READER),
                 )
@@ -274,6 +279,9 @@ class TestConcurrentLoginDuringDowngrade:
             with Session(clean_database) as setup:
                 user = make_user(setup, role=RoleType.WRITER)
                 user_id = user.id
+                admin_user = make_superuser(setup)
+                admin_id = admin_user.id
+                admin = login_actor(setup, admin_user)
             race_jti = jti(f"race-{attempt}")
 
             def downgrade() -> None:
@@ -283,8 +291,7 @@ class TestConcurrentLoginDuringDowngrade:
                     try:
                         change_user_authorization(
                             session=session,
-                            actor_id=uuid.uuid4(),
-                            actor_role=RoleType.SUPERADMIN,
+                            actor=admin,
                             db_user=target,
                             user_in=UserUpdate(role=RoleType.READER),
                         )
@@ -300,8 +307,7 @@ class TestConcurrentLoginDuringDowngrade:
                             assert again is not None
                             change_user_authorization(
                                 session=retry,
-                                actor_id=uuid.uuid4(),
-                                actor_role=RoleType.SUPERADMIN,
+                                actor=admin,
                                 db_user=again,
                                 user_in=UserUpdate(role=RoleType.READER),
                             )
@@ -354,9 +360,10 @@ class TestConcurrentLoginDuringDowngrade:
                         )
 
             with Session(clean_database) as cleanup:
-                row = cleanup.get(User, user_id)
-                if row is not None:
-                    cleanup.delete(row)
+                for doomed in (user_id, admin_id):
+                    row = cleanup.get(User, doomed)
+                    if row is not None:
+                        cleanup.delete(row)
                 cleanup.commit()
 
 
@@ -379,6 +386,12 @@ class TestConcurrentRoleChanges:
         with Session(clean_database) as setup:
             first_id = make_user(setup, role=RoleType.WRITER).id
             second_id = make_user(setup, role=RoleType.WRITER).id
+            # One actor per task: the race is about distinct subjects, not a
+            # shared actor row.
+            actors = {
+                first_id: login_actor(setup, make_superuser(setup)),
+                second_id: login_actor(setup, make_superuser(setup)),
+            }
         revision_before = _policy_revision(clean_database)
 
         def demote(engine: sa.Engine, user_id: uuid.UUID) -> None:
@@ -389,8 +402,7 @@ class TestConcurrentRoleChanges:
                     try:
                         change_user_authorization(
                             session=session,
-                            actor_id=uuid.uuid4(),
-                            actor_role=RoleType.SUPERADMIN,
+                            actor=actors[user_id],
                             db_user=target,
                             user_in=UserUpdate(role=RoleType.READER),
                         )

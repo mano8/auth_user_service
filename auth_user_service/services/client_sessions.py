@@ -43,7 +43,11 @@ class SessionController:
 
     @staticmethod
     def create_client_session(
-        *, session: Session, current_user: User, session_data: ClientSessionCreate
+        *,
+        session: Session,
+        current_user: User,
+        session_data: ClientSessionCreate,
+        session_family: Optional[str] = None,
     ) -> ClientSession:
         """
         Persist a new session for the current user, storing both
@@ -54,6 +58,8 @@ class SessionController:
             session (Session): SQLModel DB session.
             current_user (User): Authenticated user.
             session_data (ClientSessionCreate): Session details.
+            session_family: The session family the tokens carry as ``sid``:
+                new at login, the presented one on rotation (S1D).
 
         Returns:
             ClientSession: The newly created session record.
@@ -80,6 +86,7 @@ class SessionController:
                 session_data.external_token_expires_at
             )
             db_session.auth_generation = current_generation
+            db_session.session_family = session_family
         else:
             db_session = ClientSession(
                 user_id=current_user.id,
@@ -93,6 +100,7 @@ class SessionController:
                 external_token_expires_at=session_data.external_token_expires_at,
                 revoked=False,
                 auth_generation=current_generation,
+                session_family=session_family,
             )
         session.add(db_session)
         session.commit()

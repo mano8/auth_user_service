@@ -10,6 +10,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import SecretStr
 
 from auth_user_service.services.auth import AuthController
+from auth_user_service.core.session_claims import new_session_family
 from auth_user_service.db_models.users import User
 from auth_user_service.core.deps import SessionDep
 from auth_user_service.services.client_sessions import SessionController
@@ -167,13 +168,18 @@ async def _perform_oauth_exchange(
     )
     # Identity and account state are settled before anything is minted.
     user = _resolve_google_user(session, oauth_token)
-    access_token, refresh_token, jti = AuthController.create_auth_tokens(user=user)
+    # Each login starts a new session family (S1D); stateless keeps none.
+    family = None if settings.is_stateless else new_session_family()
+    access_token, refresh_token, jti = AuthController.create_auth_tokens(
+        user=user, session_family=family
+    )
     access_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     AuthController.create_auth_session(
         session=session,
         user=user,
         jti=jti,
         refresh_token=refresh_token,
+        session_family=family,
         external_token=ExternalTokensData(
             expires=oauth_token.expires_in,  # type: ignore[attr-defined]
             access=SecretStr(oauth_token.access_token),  # type: ignore[attr-defined]

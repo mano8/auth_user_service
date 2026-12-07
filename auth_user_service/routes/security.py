@@ -32,10 +32,11 @@ the same operation; it writes its own privileged-action audit row.
 """
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlmodel import SQLModel, col, func, select
+from sqlmodel import Session, SQLModel, col, func, select
 
 from auth_user_service.core.client import (
     ApiKeyPurgeRateLimiter,
@@ -45,6 +46,7 @@ from auth_user_service.core.client import (
 )
 from auth_user_service.core.config import settings
 from auth_user_service.core.deps import (
+    CurrentUserFresh,
     RedisDep,
     SessionDep,
     get_current_active_admin,
@@ -66,7 +68,20 @@ from auth_user_service.services.audit import (
 )
 from auth_sdk_m8.authorization import has_superuser_privileges
 from auth_sdk_m8.observability.metrics import get as _get_metrics
+from auth_sdk_m8.schemas.base import RoleType
 from auth_sdk_m8.schemas.user import UserModel
+
+from auth_user_service.services.actor_lock import (
+    NOT_ENOUGH_PRIVILEGES_DETAIL,
+    ActorNotAuthorized,
+    lock_fresh_actor,
+    require_locked_superuser,
+)
+from auth_user_service.services.freshness import (
+    SESSION_REVOKED_DETAIL,
+    StaleCredential,
+    TokenEvidence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -216,15 +231,34 @@ def _enforce_audit_purge_rate_limit(redis: RedisDep, user_id: str) -> None:
         )
 
 
+def _locked_superuser_role(evidence: TokenEvidence) -> Callable[[Session], RoleType]:
+    """Re-decide the purging actor under its row lock; return the locked role.
+
+    Run by the purge inside every transaction it commits (S1D, ``N89``): the
+    audit log is evidence, so a superadmin whose token went stale, or whose
+    stored role is no longer superadmin, deletes nothing more.
+    """
+
+    def authorize(session: Session) -> RoleType:
+        actor = lock_fresh_actor(session, evidence).actor
+        require_locked_superuser(actor)
+        return actor.role
+
+    return authorize
+
+
 @router.post(
-    "/audit-log/purge", include_in_schema=False, response_model=AuditPurgeResponse
+    "/audit-log/purge",
+    include_in_schema=False,
+    response_model=AuditPurgeResponse,
+    dependencies=[Depends(get_current_active_superuser)],
 )
 def purge_audit_log(
     *,
     session: SessionDep,
     redis: RedisDep,
     payload: AuditPurgeRequest,
-    current_user: UserModel = Depends(get_current_active_superuser),
+    current_user: CurrentUserFresh,
 ) -> Any:
     """Superadmin-only maintenance action: the audit table's sole removal path.
 
@@ -238,7 +272,9 @@ def purge_audit_log(
     is newer than the horizon it was computed from (mirrors the tombstone
     retention-horizon + guarded-cleanup pattern, 3.5.1). JWT-only (inherited
     from `get_current_active_superuser`), excluded from the OpenAPI schema,
-    and rate limited.
+    and rate limited. A sensitive route (S1D): a stale token is refused
+    (`401`), and every batch re-decides the actor under its row lock, so a
+    demoted or revoked superadmin deletes nothing more (`401`/`403`).
     """
     _enforce_audit_purge_rate_limit(redis, str(current_user.id))
 
@@ -248,9 +284,18 @@ def purge_audit_log(
             window=payload.window,
             actor_user_id=current_user.id,
             actor_role=current_user.role,
+            authorize=_locked_superuser_role(current_user.evidence()),
         )
     except AuditRetentionFloorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except StaleCredential as exc:
+        session.rollback()
+        raise HTTPException(status_code=401, detail=SESSION_REVOKED_DETAIL) from exc
+    except ActorNotAuthorized as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=403, detail=NOT_ENOUGH_PRIVILEGES_DETAIL
+        ) from exc
 
     return AuditPurgeResponse(window=result.window, removed=result.removed)
 

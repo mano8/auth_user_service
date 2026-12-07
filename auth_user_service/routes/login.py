@@ -6,11 +6,11 @@ persisting session metadata, and managing token revocation via Redis.
 """
 
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Optional
 
 from redis import Redis
-from sqlmodel import Session
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
@@ -37,9 +37,19 @@ from auth_user_service.core.deps import (
     _access_validator,
 )
 from auth_user_service.core.security import SecurityHelper
+from auth_user_service.core.session_claims import (
+    SessionClaims,
+    new_session_family,
+    read_session_claims,
+)
 from auth_user_service.db_models.users import UserPublic
 from auth_user_service.services.auth import AuthController
 from auth_user_service.services.client_sessions import SessionController
+from auth_user_service.services.logout import (
+    LogoutController,
+    PresentedCredential,
+    plan_logout,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -219,7 +229,11 @@ def login_access_token(
         "event=login.success user_id=%s ip=%s ts=%s", str(user.id), ip, _now_iso()
     )
 
-    access_token, refresh_token, jti = AuthController.create_auth_tokens(user=user)
+    # Each login starts a new session family (S1D); stateless keeps none.
+    family = None if settings.is_stateless else new_session_family()
+    access_token, refresh_token, jti = AuthController.create_auth_tokens(
+        user=user, session_family=family
+    )
 
     if not settings.is_stateless:
         AuthController.create_auth_session(
@@ -227,6 +241,7 @@ def login_access_token(
             user=user,
             jti=jti,
             refresh_token=refresh_token,
+            session_family=family,
         )
         if redis is not None:
             RedisRefreshStore(redis).register(jti, _REFRESH_TTL_SECONDS)
@@ -260,93 +275,56 @@ def _decode_refresh_or_raise(refresh_token: str, _m: Any) -> tuple:
         raise HTTPException(status_code=401, detail=str(err)) from err
 
 
-def _revoke_access_jti(
-    token: str, session: Session, redis: Optional[Redis], _m: Any
-) -> tuple[str | None, bool]:
-    """Revoke the access token JTI — DB row first, then Redis (3.5.4).
+def _refresh_claims(refresh_token: str) -> SessionClaims:
+    """The ``gen``/``sid`` of a refresh token the SDK decoder just verified."""
+    return read_session_claims(refresh_token)
 
-    ``SessionController.revoke_session_jti`` deletes the authoritative session
-    row in the same operation, so a Redis outage degrades only the accelerator;
-    a failure of the authoritative delete surfaces as ``failed`` and the caller
-    applies the fail-closed session-write posture. Returns (jti, failed).
-    """
-    if not settings.is_stateful:
-        return None, False
+
+def _presented_access(token: str) -> Optional[PresentedCredential]:
+    """The verified access token as logout evidence, or ``None`` (S1D)."""
     try:
         payload = _access_validator.validate_access_token(token)
-        jti = payload.jti
-        if payload.exp is not None:
-            expires_at = datetime.fromtimestamp(payload.exp, tz=timezone.utc)
-        else:
-            expires_at = datetime.now(timezone.utc) + timedelta(
-                minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
-            )
-        SessionController.revoke_session_jti(
-            jti, expires_at, redis, session=session, user_id=payload.sub
+        user_id = uuid.UUID(payload.sub)
+    except (InvalidToken, ValueError):
+        return None
+    if payload.exp is not None:
+        expires_at = datetime.fromtimestamp(payload.exp, tz=timezone.utc)
+    else:
+        expires_at = datetime.now(timezone.utc) + timedelta(
+            minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
         )
-        return jti, False
-    except Exception:  # noqa: BLE001
-        logger.exception("Could not blacklist access token JTI on logout.")
-        if _m and _m.revocation_failure_total:
-            _m.revocation_failure_total.labels(operation="access_blacklist").inc()
-        return None, True
+    return PresentedCredential(
+        user_id=user_id,
+        jti=payload.jti,
+        family=read_session_claims(token).sid,
+        expires_at=expires_at,
+    )
 
 
-def _do_revoke_refresh_from_store(
-    refresh_token: str, redis: Redis, access_jti: str | None, _m: Any
-) -> tuple[str | None, bool]:
-    """Decode and revoke the refresh JTI from Redis; returns (jti, failed)."""
+def _presented_refresh(refresh_token: Optional[str]) -> Optional[PresentedCredential]:
+    """The verified refresh cookie as logout evidence, or ``None`` (S1D).
+
+    Its JTI is also the JTI of the access token issued with it, so its
+    blacklist entry is bounded by the access-token lifetime.
+    """
+    if not refresh_token:
+        return None
     try:
-        _, refresh_jti = SecurityHelper.decode_refresh_token(
+        user_id, refresh_jti = SecurityHelper.decode_refresh_token(
             refresh_token,
             secrets=_REFRESH_SECRETS,
             return_jti=True,
             old_secrets=_REFRESH_OLD_SECRETS,
         )
-        RedisRefreshStore(redis).revoke(refresh_jti)
-        result_jti = refresh_jti if access_jti is None else access_jti
-        return result_jti, False
-    except Exception:  # noqa: BLE001
-        logger.exception("Could not revoke refresh JTI on logout.")
-        if _m and _m.revocation_failure_total:
-            _m.revocation_failure_total.labels(operation="refresh_allowlist").inc()
-        return access_jti, True
-
-
-def _revoke_refresh_jti(
-    refresh_token: str, redis: Optional[Redis], access_jti: str | None, _m: Any
-) -> tuple[str | None, bool]:
-    """Revoke the refresh JTI from the allowlist; returns (jti, failed)."""
-    if settings.is_stateless:
-        return access_jti, False
-    if redis is not None:
-        return _do_revoke_refresh_from_store(refresh_token, redis, access_jti, _m)
-    # Redis unavailable
-    _mode = settings.effective_failure_mode("session_write")
-    if _m and _m.degraded_decision_total:
-        _m.degraded_decision_total.labels(
-            control="session_write", mode=_mode, reason="redis_unavailable"
-        ).inc()
-    if _mode == "fail_closed":
-        logger.error("Could not revoke refresh JTI on logout: Redis unavailable.")
-        if _m and _m.revocation_failure_total:
-            _m.revocation_failure_total.labels(operation="refresh_allowlist").inc()
-        return access_jti, True
-    return access_jti, False
-
-
-def _delete_db_session(session: Session, jti: str | None, _m: Any) -> bool:
-    """Delete the DB session for jti; returns True if the operation failed."""
-    if settings.is_stateless or jti is None:
-        return False
-    try:
-        SessionController.delete_session_by_jti(session=session, jti=jti)
-        return False
-    except Exception:  # noqa: BLE001
-        logger.exception("Could not delete DB session on logout.")
-        if _m and _m.revocation_failure_total:
-            _m.revocation_failure_total.labels(operation="db_session").inc()
-        return True
+    except InvalidToken:
+        return None
+    return PresentedCredential(
+        user_id=user_id,
+        jti=refresh_jti,
+        family=_refresh_claims(refresh_token).sid,
+        expires_at=datetime.now(timezone.utc)
+        + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
 
 
 @router.post("/refresh-token/", response_model=Token)
@@ -385,6 +363,19 @@ def login_refresh_token(
     if user is None or user.is_active is not True:
         raise HTTPException(status_code=401, detail="Invalid user or inactive user")
 
+    # Generation binding, every mode (S1D, N70): a refresh token minted before
+    # a password change, reset, remediation, or role change carries an older
+    # ``gen`` and cannot be chained past it. stateless also refuses a token
+    # without ``gen`` (one re-login after the upgrade).
+    claims = _refresh_claims(refresh_token)
+    if not AuthController.refresh_generation_is_current(
+        user=user, token_generation=claims.gen
+    ):
+        if _m and _m.token_refresh_total:
+            _m.token_refresh_total.labels(result="revoked").inc()
+        response.delete_cookie(key="refresh_token")
+        raise HTTPException(status_code=401, detail="Session revoked or superseded")
+
     # Generation revalidation under the row lock: a refresh racing a revocation
     # must not preserve the superseded session lineage. This is DB-authoritative
     # (independent of the Redis allowlist) and applies only when sessions are
@@ -397,8 +388,11 @@ def login_refresh_token(
         response.delete_cookie(key="refresh_token")
         raise HTTPException(status_code=401, detail="Session revoked or superseded")
 
+    # Rotation keeps the session family; a pre-upgrade token without one
+    # starts a family here. stateless keeps none.
+    family = None if settings.is_stateless else (claims.sid or new_session_family())
     access_token, new_refresh_token, new_jti = AuthController.create_auth_tokens(
-        user=user
+        user=user, session_family=family
     )
 
     if not settings.is_stateless:
@@ -436,6 +430,7 @@ def login_refresh_token(
             user=user,
             jti=new_jti,
             refresh_token=new_refresh_token,
+            session_family=family,
         )
 
     if _m and _m.token_refresh_total:
@@ -457,19 +452,29 @@ def logout(
     response: Response,
     session: SessionDep,
     token: TokenDep,
-    redis: RedisDep,
-    refresh_token: str = Depends(_get_refresh_cookie),
+    refresh_token: Annotated[Optional[str], Cookie(alias="refresh_token")] = None,
 ) -> ResponseMessage:
-    """Revoke both tokens, delete the DB session, and clear the cookie."""
+    """End the caller's own session family, and clear the cookie when it is theirs.
+
+    Both credentials are decoded before anything is revoked (S1D, ``N91``,
+    ``N100``). The access token proves the caller's subject and family; in
+    ``stateful``/``hybrid`` that family's session row is deleted whatever its
+    current JTI (a refresh that raced this logout cannot keep it alive), and
+    its JTIs are blacklisted and dropped from the refresh allowlist through
+    the durable outbox. A cookie that names another subject or another family
+    belongs to a newer session: it is neither revoked nor cleared. See
+    :mod:`auth_user_service.services.logout`.
+    """
     _m = _get_metrics()
 
-    access_jti, access_failed = _revoke_access_jti(token, session, redis, _m)
-    jti, refresh_failed = _revoke_refresh_jti(refresh_token, redis, access_jti, _m)
-    db_failed = _delete_db_session(session, jti, _m)
-
-    _revocation_failed = access_failed or refresh_failed or db_failed
-
-    if _revocation_failed:
+    plan = plan_logout(_presented_access(token), _presented_refresh(refresh_token))
+    try:
+        LogoutController.logout(session, plan)
+    except Exception:  # noqa: BLE001
+        session.rollback()
+        logger.exception("Could not end the session family on logout.")
+        if _m and _m.revocation_failure_total:
+            _m.revocation_failure_total.labels(operation="db_session").inc()
         _mode = settings.effective_failure_mode("session_write")
         if _m and _m.degraded_decision_total:
             _m.degraded_decision_total.labels(
@@ -484,7 +489,8 @@ def logout(
     if _m and _m.logout_total:
         _m.logout_total.inc()
 
-    response.delete_cookie(key="refresh_token")
+    if plan.clear_cookie:
+        response.delete_cookie(key="refresh_token")
     return ResponseMessage(success=True, msg="Logged out successfully")
 
 

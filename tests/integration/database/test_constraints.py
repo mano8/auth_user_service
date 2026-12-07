@@ -44,7 +44,9 @@ from auth_user_service.db_models.users import User
 from auth_user_service.services.identity_blocks import IdentityBlockController
 from auth_user_service.services.role_admin import delete_user_account
 from tests.integration.database._factories import (
+    login_actor,
     make_api_key,
+    make_superuser,
     make_user,
     aware_utc,
     raw_insert_user,
@@ -263,9 +265,8 @@ class TestIdentityBlock:
 
         delete_user_account(
             session=it_session,
-            actor_id=uuid.uuid4(),
-            actor_role=RoleType.SUPERADMIN,
-            db_user=user,
+            actor=login_actor(it_session, make_superuser(it_session)),
+            target_id=user_id,
             block_google_identity=True,
         )
 

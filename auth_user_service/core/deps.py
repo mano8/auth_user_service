@@ -6,6 +6,7 @@ and role/privilege guards for auth_user_service routes.
 """
 
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import Annotated, Optional
 
@@ -14,6 +15,7 @@ from typing import Callable
 from fastapi import Depends, Header, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordBearer
 from redis import ConnectionPool, Redis
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from auth_sdk_m8.authorization import (
@@ -41,6 +43,7 @@ from auth_sdk_m8.security.guards import INTERNAL_TOKEN_HEADER, extract_bearer_to
 from auth_user_service.core.client import RedisSessionManager
 from auth_user_service.core.config import settings
 from auth_user_service.core.consumer_registry import get_consumer_registry
+from auth_user_service.core.session_claims import read_session_claims
 from auth_user_service.services.service_token import (
     ServiceTokenError,
     decode_service_token,
@@ -50,6 +53,11 @@ from auth_user_service.core.engine_sync import SessionDep  # noqa: F401 (re-expo
 from auth_user_service.db_models.api_keys import ApiKey
 from auth_user_service.db_models.users import User
 from auth_user_service.services.api_keys import ApiKeyService, RateLimitEnforcer
+from auth_user_service.services.freshness import (
+    SESSION_REVOKED_DETAIL,
+    TokenEvidence,
+    principal_is_fresh,
+)
 
 # Redis hash key for write-behind last_used_at updates: field=key_id, value=ISO timestamp
 LAST_USED_AT_HASH = "api_key:luat"
@@ -195,18 +203,66 @@ def _check_jti_revocation(jti: str) -> None:
         )
 
 
-def get_current_user(token: TokenDep) -> UserModel:
+def _session_revoked(reason: str) -> HTTPException:
+    """Count a refused token and build the ``401 Session revoked`` answer."""
+    _m = _get_metrics()
+    if _m and _m.token_validation_failures_total:
+        _m.token_validation_failures_total.labels(reason=reason).inc()
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=SESSION_REVOKED_DETAIL,
+    )
+
+
+def _auth_db_unavailable(exc: SQLAlchemyError) -> HTTPException:
+    """The fail-closed ``503`` for an unreachable authoritative database."""
+    _logger.warning("auth.freshness.db_unavailable error=%s", type(exc).__name__)
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Authentication service temporarily unavailable",
+    )
+
+
+def _require_current(session: Session, evidence: TokenEvidence) -> None:
+    """Apply the DB-authoritative freshness decision; ``401`` / ``503`` (S1D)."""
+    try:
+        fresh = principal_is_fresh(session, evidence)
+    except SQLAlchemyError as exc:
+        raise _auth_db_unavailable(exc) from exc
+    if not fresh:
+        raise _session_revoked("revoked")
+
+
+def _subject_id(sub: str) -> uuid.UUID:
+    """The token subject as a UUID; a malformed subject is a revoked session."""
+    try:
+        return uuid.UUID(sub)
+    except ValueError as exc:
+        raise _session_revoked("invalid") from exc
+
+
+def get_current_user(token: TokenDep, session: SessionDep) -> UserModel:
     """Validate the access token and return the authenticated user.
+
+    In ``stateful`` mode every issuer-authenticated request also applies the
+    DB-authoritative decision v2 jti-status uses (tombstone, the subject's
+    session row holding the JTI, an active canonical owner, the current
+    generation), after the JWT checks and the Redis blacklist accelerator
+    (S1D, ``N69``). A token whose session row was replaced by a later login,
+    rotated by a refresh, revoked, or made stale is refused at once, Redis or
+    not; an unreachable database is a ``503``.
 
     Args:
         token: JWT string extracted from the Authorization header.
+        session: The request's database session.
 
     Returns:
         Authenticated ``UserModel``.
 
     Raises:
-        HTTPException 401: Token revoked (stateful mode only).
+        HTTPException 401: Token revoked, superseded, or stale (stateful only).
         HTTPException 403: Token invalid, expired, or user inactive.
+        HTTPException 503: Revocation state unavailable (stateful only).
     """
     try:
         payload = _access_validator.validate_access_token(token)
@@ -219,10 +275,15 @@ def get_current_user(token: TokenDep) -> UserModel:
             detail="Could not validate credentials.",
         ) from ex
 
-    # JTI blacklist check only applies in stateful mode.
-    # In hybrid mode, access tokens are stateless; only refresh JTIs are tracked.
+    # Access-token revocation is tracked only in stateful mode. In hybrid and
+    # stateless modes an access token stays valid until it expires, except on
+    # the sensitive routes (CurrentUserFresh).
     if settings.is_stateful:
         _check_jti_revocation(payload.jti)
+        _require_current(
+            session,
+            TokenEvidence(user_id=_subject_id(payload.sub), jti=payload.jti),
+        )
 
     if not payload.is_active:
         _m = _get_metrics()
@@ -239,6 +300,71 @@ def get_current_user(token: TokenDep) -> UserModel:
 
 
 CurrentUser = Annotated[UserModel, Depends(get_current_user)]
+
+
+class FreshUser(UserModel):
+    """A user whose token was just proved current, plus that token's evidence.
+
+    Returned by :func:`get_current_user_fresh`. It is a ``UserModel``, so a
+    route reads it like ``CurrentUser``; :meth:`evidence` hands the token's
+    subject, JTI, ``gen`` and ``sid`` to
+    :func:`~auth_user_service.services.actor_lock.lock_fresh_actor`, which
+    re-decides under the row lock of the mutation.
+    """
+
+    token_jti: str
+    token_generation: Optional[int] = None
+    token_family: Optional[str] = None
+
+    def evidence(self) -> TokenEvidence:
+        """The token evidence to re-decide under a lock."""
+        return TokenEvidence(
+            user_id=self.id,
+            jti=self.token_jti,
+            generation=self.token_generation,
+            family=self.token_family,
+        )
+
+
+def get_current_user_fresh(
+    token: TokenDep, session: SessionDep, current_user: CurrentUser
+) -> FreshUser:
+    """The sensitive-route principal: refuse a superseded or stale token (S1D).
+
+    Used by the password change, the email change, API-key creation and the
+    admin key routes, self-deletion, admin user create/update/delete, and the
+    audit-log purge. In ``stateful`` mode :func:`get_current_user` has already
+    applied the decision. In ``hybrid`` the same decision runs here (session
+    rows exist there). In ``stateless`` the token's ``gen`` claim must equal
+    the owner's current ``auth_generation`` (an active, canonical owner; one
+    primary-key read); a token without ``gen`` is refused (one re-login after
+    the upgrade). Refused → ``401 Session revoked``; database unreachable →
+    ``503``.
+
+    *token* was verified by :func:`get_current_user` in this same request
+    (FastAPI resolves the shared ``TokenDep`` once), so its claims are read
+    without verifying it again.
+    """
+    claims = read_session_claims(token)
+    if claims.jti is None:
+        raise _session_revoked("invalid")
+    evidence = TokenEvidence(
+        user_id=current_user.id,
+        jti=claims.jti,
+        generation=claims.gen,
+        family=claims.sid,
+    )
+    if not settings.is_stateful:
+        _require_current(session, evidence)
+    return FreshUser(
+        **current_user.model_dump(),
+        token_jti=claims.jti,
+        token_generation=claims.gen,
+        token_family=claims.sid,
+    )
+
+
+CurrentUserFresh = Annotated[FreshUser, Depends(get_current_user_fresh)]
 
 
 def get_current_active_admin(current_user: CurrentUser) -> UserModel:

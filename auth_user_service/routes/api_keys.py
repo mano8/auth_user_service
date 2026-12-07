@@ -20,13 +20,14 @@ from sqlmodel import Field, col, select
 from auth_sdk_m8.controllers.base import BaseController
 from auth_sdk_m8.models.shared import Message
 from auth_sdk_m8.observability import metrics as _metrics
-from auth_sdk_m8.schemas.user import UserModel
 from auth_user_service.core.config import settings
 from auth_user_service.core.deps import (
     CurrentApiKey,
     CurrentUser,
+    CurrentUserFresh,
     SessionDep,
     get_current_active_superuser,
+    get_current_user_fresh,
 )
 from auth_user_service.core.exceptions import handle_route_exception
 from auth_user_service.db_models.api_keys import (
@@ -37,8 +38,13 @@ from auth_user_service.db_models.api_keys import (
     ApiKeysAdminPublic,
 )
 from auth_user_service.db_models.privileged_action_audit import AuditAction
+from auth_user_service.services.actor_lock import lock_fresh_actor
 from auth_user_service.services.api_keys import ApiKeyAudienceError, ApiKeyService
 from auth_user_service.services.audit import record_privileged_action
+from auth_user_service.services.freshness import (
+    SESSION_REVOKED_DETAIL,
+    StaleCredential,
+)
 
 router = APIRouter(prefix="/profile/api-keys", tags=["api-keys"])
 
@@ -77,7 +83,7 @@ def verify_api_key(api_key: CurrentApiKey) -> Any:
 def create_api_key(
     *,
     session: SessionDep,
-    current_user: CurrentUser,
+    current_user: CurrentUserFresh,
     body: ApiKeyCreate,
 ) -> Any:
     """Create a new API key for the authenticated user.
@@ -88,6 +94,10 @@ def create_api_key(
     requested audiences are authorized against the enabled introspection consumers
     before the key is written (``409`` on an invalid/ineligible audience), and the
     key row plus its audience bindings are committed atomically.
+
+    A sensitive route (S1D): a superseded or stale token is refused (``401``),
+    and the decision is re-applied under the owner's row lock, held through
+    the count and the insert until the commit.
     """
     try:
         # Authorize audiences before allocating the key so an invalid request
@@ -95,6 +105,7 @@ def create_api_key(
         audiences: list[str] = (
             ApiKeyService.validate_audiences(body.audiences) if body.audiences else []
         )
+        lock_fresh_actor(session, current_user.evidence())
 
         # The cap bounds *live* credentials only (APIKEY-LIFECYCLE-01): an
         # expired-but-unrevoked key must not force a manual revoke before a
@@ -146,6 +157,10 @@ def create_api_key(
     except ApiKeyAudienceError as ex:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail=str(ex)
+        ) from ex
+    except StaleCredential as ex:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=SESSION_REVOKED_DETAIL
         ) from ex
     except HTTPException:
         raise
@@ -254,7 +269,10 @@ admin_router = APIRouter(prefix="/api-keys", tags=["api-keys-admin"])
 
 @admin_router.get(
     "/by-user/{user_id}/",
-    dependencies=[Depends(get_current_active_superuser)],
+    dependencies=[
+        Depends(get_current_active_superuser),
+        Depends(get_current_user_fresh),
+    ],
     response_model=ApiKeysAdminPublic,
     responses=BaseController.get_error_responses(),
 )
@@ -289,13 +307,14 @@ def admin_list_user_api_keys(
 
 @admin_router.post(
     "/revoke/{key_id}/",
+    dependencies=[Depends(get_current_active_superuser)],
     response_model=Message,
     responses=BaseController.get_error_responses(),
 )
 def admin_revoke_api_key(
     *,
     session: SessionDep,
-    current_user: UserModel = Depends(get_current_active_superuser),
+    current_user: CurrentUserFresh,
     key_id: uuid.UUID,
 ) -> Any:
     """Superadmin-only: revoke any user's API key (delete-equivalent).

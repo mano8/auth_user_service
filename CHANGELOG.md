@@ -23,12 +23,15 @@ every password mutation revokes the account's sessions (`A4`, finding
 `ACCT-G5`), and the follow-up fixes throttle re-authentication, make every
 rate-limit counter expire, take the client IP from trusted proxies only, and
 forbid changing the email and the password in one request (`S1B`, findings
-`N25`, `N26`, `N39`, `N47`, `N54`, `N120`). No route is added and
-`CONTRACT_VERSION` stays `"2.0"`. `PATCH /profile/update/me/` gains one
-optional request field, `current_password`. One table is added,
-`auth_identity_block`, by an additive revision in each tracked compose
-migration chain; nothing reads it before the new code runs, so it can be
-applied ahead of the rollout.
+`N25`, `N26`, `N39`, `N47`, `N54`, `N120`). Revocation then holds at the
+issuer in every token mode, privileged changes are authorized from the stored
+account, and logout ends its own session family (`S1D`, findings `N69`,
+`N70`, `N89`, `N91`, `N100`). No route is added and `CONTRACT_VERSION` stays
+`"2.0"`. `PATCH /profile/update/me/` gains one optional request field,
+`current_password`. One table, `auth_identity_block`, and one nullable column,
+`auth_client_session.session_family`, are added by additive revisions in each
+tracked compose migration chain; nothing reads them before the new code runs,
+so they can be applied ahead of the rollout.
 
 ### Security
 
@@ -107,14 +110,69 @@ applied ahead of the rollout.
   `revocation_enqueued: true`, and the existing `edit` audit row is written,
   plus an `event=password.changed … actor=admin actor_id=<id>` log line.
 - **What "revokes every session" covers depends on `TOKEN_MODE`** (`N25`).
-  For a password change, an email change, a deletion, and the remediation, the
-  database revocation is immediate: `jti-status` denies the sessions at once.
-  The issuer itself checks an access token's revocation only in `stateful`
-  mode. In `hybrid` and `stateless`, an issued access token stays valid on the
-  issuer until it expires (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 30); in
-  `stateless` the refresh token does too, because the issuer tracks no session.
-  Even in `stateful`, the blacklist captures only the access token of the
-  account's latest login. `stateful` is required for immediate revocation.
+  For a password change, an email change, a role change, a deactivation, a
+  deletion, and the remediation, the database revocation is immediate:
+  `jti-status` denies the sessions at once, and so do the issuer's refresh and
+  its sensitive routes, in every mode (below). In `hybrid` and `stateless`,
+  the issuer's other routes still accept an issued access token until it
+  expires (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 30). `stateful` is required
+  for immediate revocation everywhere.
+- **The issuer refuses superseded access tokens in `stateful`** (`N69`). The
+  issuer's `get_current_user` checked only the Redis JTI blacklist, which
+  holds the access token of an account's latest login only: an account keeps
+  one session row, and each login overwrites it. So an access token from an
+  earlier login stayed valid on issuer routes after a password change or a
+  remediation, though `jti-status` already refused it. Every
+  issuer-authenticated request in `stateful` now applies the database decision
+  `jti-status` uses, keyed by subject and JTI: the tombstone, the session row
+  holding that JTI, an active owner whose stored role and flag are consistent,
+  and the current `auth_generation`. A refused token answers
+  `401 Session revoked`; an unreachable database answers `503`, never an
+  acceptance. The Redis blacklist stays an accelerator, so a Redis outage does
+  not weaken the decision. `jti-status` answers are unchanged.
+- **Sensitive routes decide every token freshly, in every mode.** Password
+  change, profile and email update, self-deletion, API-key creation, the admin
+  API-key routes, admin user create (`/users/new_user/`, `/users/signup/`),
+  update and delete, and the audit-log purge apply the `stateful` decision in
+  `hybrid` too. In `stateless`, which keeps no session rows, they compare the
+  token's new `gen` claim with the owner's current `auth_generation` and
+  `is_active`; a token without `gen` is refused.
+- **Refresh is bound to the account's generation in every mode** (`N70`). In
+  `stateless` the refresh route checked no allowlist, lineage, or rotation, and
+  the refresh token carried no generation, so a stolen refresh token kept
+  minting successors after a password change or a reset. Access and refresh
+  tokens now carry `gen`, and a refresh whose `gen` is not the owner's current
+  generation is refused (`401 Session revoked or superseded`) in every mode.
+- **Privileged changes are authorized from the stored account** (`N89`).
+  A route's dependency check is check-then-act, and the admin decisions (the
+  role matrix, self-promotion, the last-superuser rule, the audit `actor_role`)
+  used the role from the token's claims. A superadmin request held after its
+  dependency could commit a new superadmin after that superadmin's password
+  change, remediation, or demotion. Every sensitive route that writes now
+  re-decides its caller inside the transaction it commits: it locks the
+  policy row when the superuser set can change, then every user row it needs
+  in one statement ordered by id, then re-applies the decision above on the
+  locked rows. The locked row's `role`, `is_superuser`, and `is_active` replace
+  the token's claims for every decision and for the audit row. A stale caller
+  gets `401`, a caller whose stored role no longer allows the change gets
+  `403`, and nothing is written: no row, no audit row, no outbox effect. The
+  audit-log purge re-decides before every batch. Admin session and API-key
+  revocation are exempt; a stale caller can only remove access there.
+- **Logout ends its own session family** (`N91`). Logout deleted the session
+  row only where its JTI equalled the presented access JTI, so a refresh that
+  rotated the row concurrently (another tab, a late response) left a live
+  session after logout. Sessions now record a family, started at login and kept
+  on every refresh (the `sid` claim), and logout deletes that family's row
+  under the owner's row lock whatever its current JTI, then revokes its JTIs
+  through the durable outbox. A newer login of the same account (another
+  family) is untouched.
+- **Logout no longer revokes another session's cookie** (`N100`). Logout
+  revoked the access JTI and the cookie's refresh JTI independently, and
+  discarded the cookie's subject, so a stale tab presenting an old access
+  token beside a newer login's shared cookie revoked the newer session. The
+  access token now decides whose family ends; a cookie of another account or
+  another family is neither revoked nor cleared. A matching cookie ends with
+  its family and is cleared.
 - **Re-authentication is throttled** (`N26`). `PATCH /profile/update/me/`
   (email change) and `PATCH /profile/me/password/` ran the `current_password`
   check unthrottled, so a stolen session could guess the password at hash
@@ -182,12 +240,33 @@ applied ahead of the rollout.
   after an expiry.
 - **Behavior change: `PATCH /profile/me/password/` signs the caller out when
   it applies.** The response is still `200` with the same message. The access
-  token stops working once the revocation propagates (`stateful`) or when it
-  expires (`hybrid`, `stateless`). The refresh is refused at once in `stateful`
-  and `hybrid`; in `stateless` it stays valid until it expires (see the token
-  mode bullet above). The client signs in again with the new password, as
-  after an expiry. A GOOGLE account now gets `403` instead of
-  `400 Incorrect password`.
+  token stops working at once in `stateful`, and on the sensitive routes in
+  every mode; on the other routes of `hybrid` and `stateless` it works until
+  it expires (see the token mode bullet above). The refresh is refused at once
+  in every mode. The client signs in again with the new password, as after an
+  expiry. A GOOGLE account now gets `403` instead of `400 Incorrect password`.
+- **Behavior change: in `stateful`, a newer login ends the earlier one at the
+  issuer.** An account keeps one session row, so a login on another browser or
+  device ends the earlier one's session; `jti-status` consumers already
+  refused its token, and now the issuer does too. A refresh likewise ends the
+  access token it replaces. The earlier browser signs in again.
+- **Behavior change: in `stateless`, every session signs in again once after
+  the upgrade.** Tokens issued before `2.4.0` carry no `gen`, so the sensitive
+  routes and refresh refuse them. In `stateful` and `hybrid` a pre-upgrade
+  refresh token is still accepted (its session row decides) until it expires.
+- **Behavior change: a caller whose stored account changed is refused on
+  privileged writes.** A token whose claims still say superadmin while the
+  stored row no longer does now gets `403` (or `401` when the change revoked
+  its session) on the admin routes and the audit-log purge.
+- **Behavior change: logout.** `POST /login/logout/` answers `200` without a
+  `refresh_token` cookie (it answered `401`). When the access token does not
+  verify, a valid cookie ends its own family. A cookie of another account or
+  another family is left in place, not cleared. Logout no longer needs Redis:
+  with Redis down it deletes the session row and leaves the blacklist and
+  allowlist effects in the outbox, instead of answering `503`;
+  `SESSION_WRITE_FAILURE_MODE` now applies to a database failure. In
+  `stateless` logout only clears the caller's own cookie: the refresh token
+  lives until it expires, as before.
 - **Behavior change: `429` on re-authentication.** Both routes above answer
   `429` once the account or the client IP is over its re-authentication
   window, before any password check.
@@ -260,6 +339,15 @@ applied ahead of the rollout.
   without a foreign key, `created_at`), with an additive revision in the
   `postgres_m8`, `rs256_m8`, `quickstart_m8`, and `metrics_m8` chains. A stack
   that generates its own migrations needs one new revision for it.
+- Token claims `gen` (the owner's `auth_generation`) and `sid` (the session
+  family; not issued in `stateless`) in access and refresh tokens. The
+  published SDK's validators ignore extra claims, so consumers parse these
+  tokens unchanged.
+- Column `auth_client_session.session_family` (nullable `VARCHAR(64)`), with
+  an additive revision in the `postgres_m8`, `rs256_m8`, `quickstart_m8`, and
+  `metrics_m8` chains. A row written before the upgrade has none; its logout
+  falls back to the JTI match until it expires. A stack that generates its own
+  migrations needs one new revision for it.
 - `PATCH /profile/update/me/` request field `current_password` (optional,
   8–128 characters, never stored).
 - Setting `TRUSTED_PROXY_IPS` (comma-separated CIDRs or IPs, default

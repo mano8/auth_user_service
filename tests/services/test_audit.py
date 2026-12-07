@@ -439,4 +439,5 @@ class TestPurgeHasNoTargetedDeletePath:
             "actor_role",
             "batch_size",
             "now",
+            "authorize",
         }

@@ -167,6 +167,73 @@ class OutboxController:
             session.add(row)
         return rows
 
+    @staticmethod
+    def enqueue_session_end_effects(
+        session: Session,
+        *,
+        user_id: Union[UUID, str],
+        auth_generation: int,
+        targets: list[RevocationTarget],
+    ) -> list[RevocationOutbox]:
+        """Add the outbox rows for ending **one** session family (S1D, logout).
+
+        Unlike a role change, ending a session does not bump the generation, so
+        a second logout presenting the same JTI would hit the outbox's unique
+        key. Each JTI therefore gets one ``blacklist`` row (it also drops the
+        refresh allowlist entry) and one **per-JTI** ``publish`` row, and an
+        effect already recorded at this generation is skipped rather than
+        added twice. Transaction-neutral: the caller commits.
+        """
+        uid = UUID(str(user_id))
+        existing = {
+            (row.effect_type, row.target_digest)
+            for row in session.exec(
+                select(RevocationOutbox).where(
+                    col(RevocationOutbox.user_id) == uid,
+                    col(RevocationOutbox.auth_generation) == auth_generation,
+                )
+            ).all()
+        }
+        rows: list[RevocationOutbox] = []
+        for target in targets:
+            digest = _digest_jti(target.jti)
+            if (EFFECT_BLACKLIST, digest) not in existing:
+                rows.append(
+                    RevocationOutbox(
+                        user_id=uid,
+                        auth_generation=auth_generation,
+                        effect_type=EFFECT_BLACKLIST,
+                        target_digest=digest,
+                        payload={
+                            "jti": target.jti,
+                            "expires_at": _as_aware_utc(target.expires_at).isoformat(),
+                        },
+                        status=STATUS_PENDING,
+                    )
+                )
+            if (EFFECT_PUBLISH, digest) not in existing:
+                event_id = _event_id(uid, auth_generation, EFFECT_PUBLISH, digest)
+                rows.append(
+                    RevocationOutbox(
+                        user_id=uid,
+                        auth_generation=auth_generation,
+                        effect_type=EFFECT_PUBLISH,
+                        target_digest=digest,
+                        payload=SessionRevokedEvent(
+                            user_id=str(uid),
+                            jti=target.jti,
+                            auth_generation=auth_generation,
+                            event_id=event_id,
+                            version=EVENT_SCHEMA_V2,
+                        ).model_dump(),
+                        status=STATUS_PENDING,
+                    )
+                )
+            existing.update({(EFFECT_BLACKLIST, digest), (EFFECT_PUBLISH, digest)})
+        for row in rows:
+            session.add(row)
+        return rows
+
 
 @dataclass(frozen=True)
 class DrainStats:

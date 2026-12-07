@@ -24,6 +24,17 @@ from auth_user_service.core.deps import get_current_user
 from auth_user_service.core.security import SecurityHelper
 
 
+@pytest.fixture(autouse=True)
+def _session_is_current():
+    """These tests cover the JWT and Redis checks; the DB decision is current.
+
+    The stateful DB-authoritative decision (S1D) has its own suite
+    (``tests/security/test_issuer_freshness.py``).
+    """
+    with patch("auth_user_service.core.deps.principal_is_fresh", return_value=True):
+        yield
+
+
 def _make_token(
     email: str = "sec_test@example.com",
     is_active: bool = True,
@@ -65,17 +76,17 @@ class TestJWTAbuse:
 
     def test_random_string_raises_403(self):
         with pytest.raises(HTTPException) as exc_info:
-            get_current_user(token="notajwtatall")
+            get_current_user(session=MagicMock(), token="notajwtatall")
         assert exc_info.value.status_code == 403
 
     def test_empty_string_raises_403(self):
         with pytest.raises(HTTPException) as exc_info:
-            get_current_user(token="")
+            get_current_user(session=MagicMock(), token="")
         assert exc_info.value.status_code == 403
 
     def test_two_part_jwt_raises_403(self):
         with pytest.raises(HTTPException) as exc_info:
-            get_current_user(token="header.payload")
+            get_current_user(session=MagicMock(), token="header.payload")
         assert exc_info.value.status_code == 403
 
     def test_tampered_signature_raises_403(self):
@@ -85,7 +96,7 @@ class TestJWTAbuse:
         tampered_sig = sig[:-4] + ("AAAA" if sig[-4:] != "AAAA" else "BBBB")
         tampered = f"{header}.{payload}.{tampered_sig}"
         with pytest.raises(HTTPException) as exc_info:
-            get_current_user(token=tampered)
+            get_current_user(session=MagicMock(), token=tampered)
         assert exc_info.value.status_code == 403
 
     def test_wrong_secret_raises_403(self):
@@ -94,7 +105,7 @@ class TestJWTAbuse:
             secret_override="Zz1_completely-different-secret-key-1234567890"
         )
         with pytest.raises(HTTPException) as exc_info:
-            get_current_user(token=token)
+            get_current_user(session=MagicMock(), token=token)
         assert exc_info.value.status_code == 403
 
     def test_inactive_user_token_raises_403(self):
@@ -108,7 +119,7 @@ class TestJWTAbuse:
         ):
             mock_mgr.return_value.is_blacklisted.return_value = False
             with pytest.raises(HTTPException) as exc_info:
-                get_current_user(token=token)
+                get_current_user(session=MagicMock(), token=token)
         assert exc_info.value.status_code == 403
         assert (
             "Inactive" in exc_info.value.detail or "inactive" in exc_info.value.detail
@@ -131,7 +142,7 @@ class TestJWTRevocation:
             mock_cfg.TOKEN_MODE = "stateful"
             mock_mgr.return_value.is_blacklisted.return_value = True
             with pytest.raises(HTTPException) as exc_info:
-                get_current_user(token=token)
+                get_current_user(session=MagicMock(), token=token)
         assert exc_info.value.status_code == 401
         assert "revoked" in exc_info.value.detail.lower()
 
@@ -147,7 +158,7 @@ class TestJWTRevocation:
         ):
             mock_cfg.TOKEN_MODE = "stateful"
             mock_mgr.return_value.is_blacklisted.return_value = False
-            result = get_current_user(token=token)
+            result = get_current_user(session=MagicMock(), token=token)
         assert isinstance(result, UserModel)
 
     def test_blacklist_not_checked_in_hybrid_mode(self):
@@ -158,7 +169,7 @@ class TestJWTRevocation:
         ):
             mock_cfg.TOKEN_MODE = "hybrid"
             mock_cfg.is_stateful = False
-            get_current_user(token=token)
+            get_current_user(session=MagicMock(), token=token)
         mock_get_redis.assert_not_called()
 
     def test_blacklist_not_checked_in_stateless_mode(self):
@@ -169,7 +180,7 @@ class TestJWTRevocation:
         ):
             mock_cfg.TOKEN_MODE = "stateless"
             mock_cfg.is_stateful = False
-            get_current_user(token=token)
+            get_current_user(session=MagicMock(), token=token)
         mock_get_redis.assert_not_called()
 
 
@@ -184,7 +195,7 @@ class TestRedisDownFailOpen:
             patch("auth_user_service.core.deps.get_redis_client", return_value=None),
         ):
             mock_cfg.TOKEN_MODE = "stateful"
-            result = get_current_user(token=token)
+            result = get_current_user(session=MagicMock(), token=token)
         assert isinstance(result, UserModel)
 
     def test_redis_none_does_not_raise_500(self):
@@ -196,6 +207,6 @@ class TestRedisDownFailOpen:
         ):
             mock_cfg.TOKEN_MODE = "stateful"
             try:
-                get_current_user(token=token)
+                get_current_user(session=MagicMock(), token=token)
             except HTTPException as ex:
                 assert ex.status_code != 500

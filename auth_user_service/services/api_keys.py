@@ -311,12 +311,22 @@ class ApiKeyService:
         incident-response deactivation must not silently re-arm possibly
         compromised credentials — so this is only ever called on deactivation.
         Returns the number of keys revoked.
+
+        The keys are read with a locking read (S1D). The caller already holds
+        the owner's row lock, which key creation also takes before it inserts
+        (``lock_fresh_actor``), so a key committed while this transaction
+        waited for that lock is visible here. A plain read would answer from
+        the MySQL/MariaDB ``REPEATABLE READ`` snapshot taken when the request
+        first read the owner, miss that key, and leave it live on a
+        deactivated account.
         """
         keys = session.exec(
-            select(ApiKey).where(
+            select(ApiKey)
+            .where(
                 ApiKey.user_id == user_id,
                 ApiKey.revoked == False,  # noqa: E712
             )
+            .with_for_update()
         ).all()
         for key in keys:
             key.revoked = True

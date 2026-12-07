@@ -25,7 +25,6 @@ import pytest
 import sqlalchemy as sa
 from sqlmodel import Session
 
-from auth_sdk_m8.schemas.base import RoleType
 
 from auth_user_service.core.security import SecurityHelper
 from auth_user_service.db_models.users import User, UserUpdate
@@ -33,7 +32,11 @@ from auth_user_service.services.role_admin import (
     CombinedCredentialChange,
     change_user_authorization,
 )
-from tests.integration.database._factories import make_superuser, make_user
+from tests.integration.database._factories import (
+    login_actor,
+    make_superuser,
+    make_user,
+)
 from tests.integration.database._races import is_serialization_failure
 
 pytestmark = pytest.mark.database_integration
@@ -79,6 +82,7 @@ class TestCombinedCredentialRace:
                 actor = make_superuser(setup)
                 target = make_user(setup)
                 actor_id, target_id = actor.id, target.id
+                evidence = login_actor(setup, actor)
                 old_email = target.email
                 old_hash = target.hashed_password
                 start_generation = target.auth_generation
@@ -97,8 +101,7 @@ class TestCombinedCredentialRace:
                 try:
                     change_user_authorization(
                         session=session,
-                        actor_id=actor_id,
-                        actor_role=RoleType.SUPERADMIN,
+                        actor=evidence,
                         db_user=row,
                         user_in=update,
                     )
@@ -178,6 +181,7 @@ class TestCombinedCredentialRace:
                 actor = make_superuser(setup)
                 target = make_user(setup)
                 actor_id, target_id = actor.id, target.id
+                evidence = login_actor(setup, actor)
                 start_generation = target.auth_generation
 
             sessions = [Session(clean_database), Session(second_engine)]
@@ -190,8 +194,7 @@ class TestCombinedCredentialRace:
                 try:
                     change_user_authorization(
                         session=session,
-                        actor_id=actor_id,
-                        actor_role=RoleType.SUPERADMIN,
+                        actor=evidence,
                         db_user=row,
                         user_in=UserUpdate(password=password),
                     )

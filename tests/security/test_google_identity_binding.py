@@ -61,6 +61,7 @@ from auth_user_service.services.identity_blocks import (
 )
 from auth_user_service.services.role_admin import delete_user_account
 from auth_user_service.services.users import UserController
+from tests.utils.fresh import login_session
 
 pytestmark = pytest.mark.security
 
@@ -205,13 +206,14 @@ def test_inactive_google_account_is_refused(db_session, google_user, metrics) ->
 # ── deletion through the real path (S1A, D-j, N18) ───────────────────────────
 
 
-def _delete(session: Session, user: User, *, actor_id: uuid.UUID, block: bool) -> None:
+def _delete(session: Session, user: User, *, actor: User, block: bool) -> None:
+    """Delete *user* as *actor*: an admin ban, or the user's own deletion."""
     delete_user_account(
         session=session,
-        actor_id=actor_id,
-        actor_role=RoleType.SUPERADMIN if block else user.role,
-        db_user=user,
+        actor=login_session(session, actor),
+        target_id=user.id,
         block_google_identity=block,
+        self_service=actor.id == user.id,
     )
 
 
@@ -221,7 +223,7 @@ def test_self_deleted_google_user_comes_back_as_a_new_account(
     """Self-deletion does not ban: the same ``sub`` provisions a fresh account,
     and the deleted account's tokens stay revoked by its tombstone."""
     old_id, sub, email = google_user.id, google_user.oauth_user_id, google_user.email
-    _delete(db_session, google_user, actor_id=old_id, block=False)
+    _delete(db_session, google_user, actor=google_user, block=False)
 
     user = _resolve_google_user(db_session, _token(email=email, sub=sub))
 
@@ -236,7 +238,7 @@ def test_admin_deleted_google_identity_is_blocked(
 ) -> None:
     """An admin deletion bans the ``sub``: nothing is provisioned for it."""
     sub, email = google_user.oauth_user_id, google_user.email
-    _delete(db_session, google_user, actor_id=superuser.id, block=True)
+    _delete(db_session, google_user, actor=superuser, block=True)
 
     exc = _refused(db_session, _token(email=email, sub=sub))
 
@@ -249,7 +251,7 @@ def test_block_stores_only_a_digest_of_the_subject(
     db_session, google_user, superuser
 ) -> None:
     deleted_id, sub = google_user.id, google_user.oauth_user_id
-    _delete(db_session, google_user, actor_id=superuser.id, block=True)
+    _delete(db_session, google_user, actor=superuser, block=True)
 
     [block] = db_session.exec(
         select(IdentityBlock).where(IdentityBlock.user_id == deleted_id)
@@ -275,7 +277,7 @@ def test_unblocked_identity_can_sign_in_again(
 ) -> None:
     deleted_id = google_user.id
     sub, email = google_user.oauth_user_id, google_user.email
-    _delete(db_session, google_user, actor_id=superuser.id, block=True)
+    _delete(db_session, google_user, actor=superuser, block=True)
 
     assert IdentityBlockController.unblock_deleted_user(db_session, deleted_id) == 1
     assert IdentityBlockController.unblock_deleted_user(db_session, deleted_id) == 0
@@ -289,7 +291,7 @@ def test_admin_deletion_of_a_password_account_blocks_nothing(
     db_session, sample_user, superuser
 ) -> None:
     deleted_id = sample_user.id
-    _delete(db_session, sample_user, actor_id=superuser.id, block=True)
+    _delete(db_session, sample_user, actor=superuser, block=True)
 
     blocks = db_session.exec(
         select(IdentityBlock).where(IdentityBlock.user_id == deleted_id)

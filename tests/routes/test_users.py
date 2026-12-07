@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
-from sqlmodel import delete, select
+from sqlmodel import select
 
 from auth_sdk_m8.schemas.base import AuthProviderType, RoleType
 from auth_user_service.db_models.api_keys import ApiKey
@@ -17,6 +17,7 @@ from auth_user_service.db_models.privileged_action_audit import (
 )
 from auth_user_service.db_models.tombstones import AuthTombstone
 from auth_user_service.db_models.users import User, UserCreate, UserRegister, UserUpdate
+from auth_user_service.services.role_admin import SelfPromotionError
 from auth_user_service.routes.users import (
     create_new_user_with_password,
     delete_user,
@@ -26,16 +27,13 @@ from auth_user_service.routes.users import (
     update_current_user,
 )
 
+from tests.utils.fresh import clear_other_superadmins, fresh_user
+
 _PASS = "testpassword123"
 
 
 def _clear_other_superadmins(db_session, keep_id: uuid.UUID) -> None:
-    # Isolates the last-superuser invariant from other superusers left behind
-    # by earlier tests on the shared session-scoped test database.
-    db_session.exec(
-        delete(User).where(User.id != keep_id, User.role == RoleType.SUPERADMIN)
-    )
-    db_session.flush()
+    clear_other_superadmins(db_session, keep_id)
 
 
 def _add_api_key(db_session, user_id: uuid.UUID) -> ApiKey:
@@ -57,7 +55,7 @@ class TestDeleteUser:
         with patch("auth_user_service.routes.users.emit"):
             result = delete_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_id=sample_user.id,
             )
 
@@ -73,7 +71,7 @@ class TestDeleteUser:
         with patch("auth_user_service.routes.users.emit"):
             delete_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_id=sample_user.id,
             )
 
@@ -90,7 +88,11 @@ class TestDeleteUser:
         deleted_id, sub = google_user.id, google_user.oauth_user_id
 
         with patch("auth_user_service.routes.users.emit"):
-            delete_user(session=db_session, current_user=superuser, user_id=deleted_id)
+            delete_user(
+                session=db_session,
+                current_user=fresh_user(db_session, superuser),
+                user_id=deleted_id,
+            )
 
         block = db_session.get(
             IdentityBlock, identity_digest(AuthProviderType.GOOGLE, sub)
@@ -103,7 +105,9 @@ class TestDeleteUser:
             patch("auth_user_service.routes.users.delete_user_account") as delete,
         ):
             delete_user(
-                session=db_session, current_user=superuser, user_id=superuser.id
+                session=db_session,
+                current_user=fresh_user(db_session, superuser),
+                user_id=superuser.id,
             )
 
         assert delete.call_args.kwargs["block_google_identity"] is False
@@ -117,7 +121,7 @@ class TestUpdateUserResponseContract:
 
         response = update_current_user(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_id=sample_user.id,
             user_in=UserUpdate(role=RoleType.WRITER),
         )
@@ -135,7 +139,7 @@ class TestUpdateUserResponseContract:
 
         response = update_current_user(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_id=sample_user.id,
             user_in=UserUpdate(full_name="Renamed"),
         )
@@ -171,7 +175,7 @@ class TestCreateNewUserWithPassword:
         email = f"created_{uuid.uuid4().hex[:8]}@example.com"
         user = create_new_user_with_password(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_in=UserCreate(email=email, password=_PASS),
         )
         assert user.email == email
@@ -182,7 +186,7 @@ class TestCreateNewUserWithPassword:
         with pytest.raises(HTTPException) as exc:
             create_new_user_with_password(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_in=UserCreate(email=sample_user.email, password=_PASS),
             )
         assert exc.value.status_code == 400
@@ -193,7 +197,7 @@ class TestRegisterUser:
         email = f"registered_{uuid.uuid4().hex[:8]}@example.com"
         user = register_user(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_in=UserRegister(email=email, password=_PASS),
         )
         assert user.email == email
@@ -204,7 +208,7 @@ class TestRegisterUser:
         with pytest.raises(HTTPException) as exc:
             register_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_in=UserRegister(email=sample_user.email, password=_PASS),
             )
         assert exc.value.status_code == 400
@@ -247,19 +251,19 @@ class TestUpdateCurrentUserErrorMapping:
         with pytest.raises(HTTPException) as exc:
             update_current_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_id=uuid.uuid4(),
                 user_in=UserUpdate(full_name="Nobody"),
             )
         assert exc.value.status_code == 404
 
     def test_email_change_to_unused_address_succeeds(
-        self, db_session, sample_user
+        self, db_session, sample_user, superuser
     ) -> None:
         new_email = f"changed_{uuid.uuid4().hex[:8]}@example.com"
         response = update_current_user(
             session=db_session,
-            current_user=sample_user,
+            current_user=fresh_user(db_session, superuser),
             user_id=sample_user.id,
             user_in=UserUpdate(email=new_email),
         )
@@ -271,30 +275,48 @@ class TestUpdateCurrentUserErrorMapping:
         with pytest.raises(HTTPException) as exc:
             update_current_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_id=superuser.id,
                 user_in=UserUpdate(email=sample_user.email),
             )
         assert exc.value.status_code == 409
         assert exc.value.detail == "User with this email already exists"
 
-    def test_self_promotion_returns_403(self, db_session, sample_user) -> None:
+    def test_self_promotion_returns_403(self, db_session, superuser) -> None:
+        with (
+            patch(
+                "auth_user_service.routes.users.change_user_authorization",
+                side_effect=SelfPromotionError("self_promotion_forbidden"),
+            ),
+            pytest.raises(HTTPException) as exc,
+        ):
+            update_current_user(
+                session=db_session,
+                current_user=fresh_user(db_session, superuser),
+                user_id=superuser.id,
+                user_in=UserUpdate(role=RoleType.SUPERADMIN),
+            )
+        assert exc.value.status_code == 403
+        assert exc.value.detail == "A user may not raise their own role"
+
+    def test_non_superuser_row_is_refused_403(self, db_session, sample_user) -> None:
+        """The locked actor row decides, not the token's claims (S1D, N89)."""
         with pytest.raises(HTTPException) as exc:
             update_current_user(
                 session=db_session,
-                current_user=sample_user,
+                current_user=fresh_user(db_session, sample_user),
                 user_id=sample_user.id,
                 user_in=UserUpdate(role=RoleType.WRITER),
             )
         assert exc.value.status_code == 403
-        assert exc.value.detail == "A user may not raise their own role"
+        assert exc.value.detail == "The user doesn't have enough privileges"
 
     def test_last_superuser_demotion_returns_409(self, db_session, superuser) -> None:
         _clear_other_superadmins(db_session, superuser.id)
         with pytest.raises(HTTPException) as exc:
             update_current_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_id=superuser.id,
                 user_in=UserUpdate(role=RoleType.USER),
             )
@@ -314,7 +336,7 @@ class TestUpdateCurrentUserErrorMapping:
             mock_handle.return_value = MagicMock()
             update_current_user(
                 session=db_session,
-                current_user=sample_user,
+                current_user=fresh_user(db_session, sample_user),
                 user_id=sample_user.id,
                 user_in=UserUpdate(full_name="Renamed"),
             )
@@ -326,7 +348,7 @@ class TestDeleteUserErrorMapping:
         with pytest.raises(HTTPException) as exc:
             delete_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_id=uuid.uuid4(),
             )
         assert exc.value.status_code == 404
@@ -336,7 +358,7 @@ class TestDeleteUserErrorMapping:
         with pytest.raises(HTTPException) as exc:
             delete_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_id=superuser.id,
             )
         assert exc.value.status_code == 409
@@ -355,7 +377,7 @@ class TestDeleteUserErrorMapping:
             mock_handle.return_value = MagicMock()
             delete_user(
                 session=db_session,
-                current_user=sample_user,
+                current_user=fresh_user(db_session, sample_user),
                 user_id=sample_user.id,
             )
         mock_handle.assert_called_once()
@@ -384,7 +406,7 @@ class TestPrivilegedActionAuditIntegration:
         email = f"audited_{uuid.uuid4().hex[:8]}@example.com"
         user = create_new_user_with_password(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_in=UserCreate(email=email, password=_PASS),
         )
         rows = _audit_for_pk(db_session, user.id)
@@ -404,7 +426,7 @@ class TestPrivilegedActionAuditIntegration:
         with pytest.raises(HTTPException):
             create_new_user_with_password(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_in=UserCreate(email=superuser.email, password=_PASS),
             )
         assert _audit_count(db_session) == before
@@ -413,7 +435,7 @@ class TestPrivilegedActionAuditIntegration:
         email = f"audited_reg_{uuid.uuid4().hex[:8]}@example.com"
         user = register_user(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_in=UserRegister(email=email, password=_PASS),
         )
         rows = _audit_for_pk(db_session, user.id)
@@ -426,7 +448,7 @@ class TestPrivilegedActionAuditIntegration:
         new_email = f"edited_{uuid.uuid4().hex[:8]}@example.com"
         update_current_user(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_id=sample_user.id,
             user_in=UserUpdate(email=new_email),
         )
@@ -445,7 +467,7 @@ class TestPrivilegedActionAuditIntegration:
         with pytest.raises(HTTPException):
             update_current_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_id=superuser.id,
                 user_in=UserUpdate(role=RoleType.USER),
             )
@@ -458,7 +480,7 @@ class TestPrivilegedActionAuditIntegration:
         with patch("auth_user_service.routes.users.emit"):
             delete_user(
                 session=db_session,
-                current_user=superuser,
+                current_user=fresh_user(db_session, superuser),
                 user_id=target_id,
             )
         # The user row is gone, but the audit row (no FK to the actor/target)

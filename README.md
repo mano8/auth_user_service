@@ -108,11 +108,11 @@ The `TOKEN_MODE` column in the table above controls how tokens are validated acr
 
 | Mode | Redis for JWT | Instant revocation | Google OAuth | Best for |
 | ---- | ------------- | ------------------ | ------------ | -------- |
-| `stateless` | No | ✗ | ✗ | Maximum scalability, no revocation needed |
-| `hybrid` | Refresh only | Refresh tokens only | ✓ | Balance: scalable access + revocable refresh |
+| `stateless` | No | Sensitive routes and refresh, on an account change only | ✗ | Maximum scalability, no revocation needed |
+| `hybrid` | Refresh only | Refresh tokens and sensitive routes | ✓ | Balance: scalable access + revocable refresh |
 | `stateful` | Yes (every request) | ✓ | ✓ | Instant logout guarantee, highest security |
 
-`stateless` disables Google OAuth (PKCE requires Redis). `hybrid` leaves a stolen access token valid until expiry after logout; use `stateful` if instant revocation is required.
+`stateless` disables Google OAuth (PKCE requires Redis). `hybrid` leaves a stolen access token valid on the non-sensitive routes until expiry after logout; use `stateful` if instant revocation is required. See [Revocation and token modes](#revocation-and-token-modes).
 
 ---
 
@@ -128,7 +128,7 @@ All routes are prefixed with `API_PREFIX` (default `/user`).
 | well-known | GET | `/.well-known/jwks.json` | — | JWKS endpoint (RS256/ES256 public key; `{"keys":[]}` for HS256) |
 | login | POST | `/login/access-token` | — | Email/password login — returns access token, sets refresh cookie |
 | login | POST | `/login/refresh-token/` | — | Refresh access token from HttpOnly cookie |
-| login | POST | `/login/logout/` | JWT | Revoke session, blacklist JTI, clear cookie |
+| login | POST | `/login/logout/` | JWT | End the caller's session family, clear its own cookie ([Logout](#logout)) |
 | login | POST | `/login/test-token/` | JWT | Validate access token, return current user |
 | google-api | GET | `/google-api/login-url/` | — | Return Google OAuth2 authorization URL (native-app PKCE flow) |
 | google-api | POST | `/google-api/exchange/` | — | One-time auth code exchange for tokens (PKCE verified, GETDEL atomic) |
@@ -548,7 +548,7 @@ The database is the source of revocation correctness. Redis blacklist entries, o
 
 | Path | Authoritative persistence | Accelerator |
 | ---- | ------------------------- | ----------- |
-| Logout | Session row deleted (`revoke_session_jti`, then the idempotent `delete_session_by_jti`) | Access-JTI blacklist, refresh allowlist revoke, per-JTI event |
+| Logout | The caller's session-family row deleted under the owner's row lock, whatever its current JTI (a refresh that raced the logout cannot keep it alive); a newer login is untouched | Durable outbox: access-JTI blacklist + refresh allowlist revoke per JTI, per-JTI event |
 | Individual session revocation (`revoke_session_jti`) | Session row deleted and committed **before** any Redis write | Access-JTI blacklist + per-JTI event |
 | Administrative revocation (`DELETE /sessions/delete/{id}/`, `/sessions/delete-by-user/{user_id}/`) | Session row(s) deleted and committed | Blacklist + refresh revoke + per-JTI (single) or user-wide (bulk) event |
 | Refresh rotation | The user's session row is re-stamped with the new JTI and the owner's current generation, so the superseded JTI matches no row | Refresh-store `rotate` (atomic swap) |
@@ -595,7 +595,7 @@ Controls what happens to each security control when Redis is unavailable. All se
 | -------- | ------- | ----------- |
 | `AUTH_STRICT_MODE` | `false` | When `true`, overrides all per-control modes to `fail_closed` |
 | `REFRESH_VALIDATION_FAILURE_MODE` | `fail_closed` | Refresh allowlist check unavailable → `fail_closed`: 503 \| `fail_open`: skip check |
-| `SESSION_WRITE_FAILURE_MODE` | `fail_closed` | Token revocation on logout fails → `fail_closed`: 503 \| `fail_open`: silent skip |
+| `SESSION_WRITE_FAILURE_MODE` | `fail_closed` | Logout cannot end the session in the database → `fail_closed`: 503 \| `fail_open`: silent skip |
 | `RATE_LIMIT_FAILURE_MODE` | `fail_open` | Rate limiter unavailable → `fail_closed`: 503 \| `fail_open`: skip check |
 | `ACCESS_REVOCATION_FAILURE_MODE` | `fail_open` | Access token blacklist check unavailable → `fail_closed`: 503 \| `fail_open`: skip |
 
@@ -697,10 +697,10 @@ Behaviour when Redis is down is controlled by the [Auth Degradation Policy](#aut
 | `TOKEN_MODE` | Login | Refresh | Logout | Google OAuth |
 | ------------ | ----- | ------- | ------ | ------------ |
 | `stateless` | ✅ unaffected | ✅ unaffected | ✅ unaffected | ❌ 503 (PKCE requires Redis) |
-| `hybrid` | ✅ works, rate limiting skipped | ❌ 503 (`REFRESH_VALIDATION_FAILURE_MODE=fail_closed`) | ❌ 503 (`SESSION_WRITE_FAILURE_MODE=fail_closed`) | ❌ 503 |
-| `stateful` | ✅ works, rate limiting skipped | ❌ 503 (`REFRESH_VALIDATION_FAILURE_MODE=fail_closed`) | ❌ 503 (`SESSION_WRITE_FAILURE_MODE=fail_closed`) | ❌ 503 |
+| `hybrid` | ✅ works, rate limiting skipped | ❌ 503 (`REFRESH_VALIDATION_FAILURE_MODE=fail_closed`) | ✅ works: the session row is deleted, the Redis effects wait in the outbox | ❌ 503 |
+| `stateful` | ✅ works, rate limiting skipped | ❌ 503 (`REFRESH_VALIDATION_FAILURE_MODE=fail_closed`) | ✅ works: the session row is deleted, the Redis effects wait in the outbox | ❌ 503 |
 
-Set `REFRESH_VALIDATION_FAILURE_MODE=fail_open` and `SESSION_WRITE_FAILURE_MODE=fail_open` to restore the previous fail-open behaviour (tokens accepted without allowlist check; logout silently skips revocation).
+Set `REFRESH_VALIDATION_FAILURE_MODE=fail_open` to restore the previous fail-open refresh (tokens accepted without allowlist check). Logout needs only the database: in `stateful` the issuer refuses the logged-out access token from the deleted row, and `jti-status` does too, before the outbox reaches Redis. A database failure during logout follows `SESSION_WRITE_FAILURE_MODE` (`503` when it fails closed).
 
 In `stateful`/`hybrid` mode with Redis down, the `/health/` endpoint reflects `effective_mode: stateless_degraded` and a `CRITICAL` log is emitted at startup.
 
@@ -949,9 +949,10 @@ For each reported account it bumps `auth_generation`, deletes the session rows, 
 durable outbox effects (Redis blacklist of each access JTI, user-wide v2 `session-revoked` event
 for consumer caches) — exactly what a role change does. `jti-status` denies those sessions at
 once, and the affected users sign in again with their password. What else stops working at once
-depends on `TOKEN_MODE` (see [Revocation and token modes](#revocation-and-token-modes)): only
-`stateful` also refuses the issued access tokens immediately; in `hybrid` they stay valid until
-they expire, and in `stateless` the refresh tokens survive too.
+depends on `TOKEN_MODE` (see [Revocation and token modes](#revocation-and-token-modes)): the
+refresh tokens and the sensitive routes refuse them in every mode; only `stateful` also refuses
+the issued access tokens on every other route, while in `hybrid` and `stateless` those routes
+accept them until they expire.
 
 `--scope reported` (the default) is a **lower bound**: it covers only the accounts the report
 finds, and the report misses an account whose Google evidence a later password login overwrote.
@@ -977,17 +978,62 @@ Wherever this README says that a password change, an email change, a deletion, o
 denies the sessions at once, and consumers that follow it or the `session-revoked` event evict
 their caches. What the issuer itself still accepts until expiry depends on `TOKEN_MODE`:
 
-| `TOKEN_MODE` | Issued access token | Refresh token |
-| --- | --- | --- |
-| `stateful` | refused once the outbox worker writes the JTI blacklist | refused at once |
-| `hybrid` | **valid until it expires** (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 30) | refused at once |
-| `stateless` | **valid until it expires** | **valid until it expires** (the issuer tracks no session) |
+| `TOKEN_MODE` | Issued access token, sensitive routes | Issued access token, other routes | Refresh token |
+| --- | --- | --- | --- |
+| `stateful` | refused at once | refused at once | refused at once |
+| `hybrid` | refused at once | **valid until it expires** (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 30) | refused at once |
+| `stateless` | refused at once | **valid until it expires** | refused at once |
 
-`stateful` is required for immediate revocation. In `hybrid` and `stateless`, a stolen access
-token outlives a password change, an email change, a deletion, and the remediation until its
-expiry. Even in `stateful`, the blacklist holds the access token of the account's **latest** login
-only: an account keeps one session row, and each login overwrites it, so an access token from an
-earlier login is not captured and stays valid at the issuer until it expires.
+In `stateful` every issuer-authenticated request is decided from the database: the token's session
+row (looked up by subject and JTI), the owner's tombstone, `is_active`, and `auth_generation`. The
+Redis blacklist is only an accelerator, so a Redis outage does not weaken the decision, and an
+unreachable database answers `503`, never an acceptance.
+
+The **sensitive routes** decide every token freshly in every mode: `PATCH /profile/update/me/`,
+`PATCH /profile/me/password/`, `DELETE /profile/delete/me/`, `POST /profile/api-keys/`,
+`GET /api-keys/by-user/{user_id}/`, `POST /api-keys/revoke/{key_id}/`, `POST /users/new_user/`,
+`POST /users/signup/`, `PATCH /users/update/{user_id}/`, `DELETE /users/delete/{user_id}/`, and
+`POST /security/audit-log/purge`. In `hybrid` they apply the `stateful` decision; in `stateless`,
+which keeps no session rows, they compare the token's `gen` claim with the owner's current
+`auth_generation` and `is_active`. A refused token answers `401 Session revoked`.
+
+Every route that **writes** something then re-decides its caller under the row lock, in the
+transaction it commits: the caller's stored role, `is_superuser`, and `is_active` — never the
+token's claims — authorize the change and name the actor in the audit log. A request already past
+its dependency when its caller's password changes, or the caller is remediated or demoted, writes
+nothing (`401`, or `403` when only the stored role changed).
+
+Refresh is bound to the generation in every mode: a refresh token issued before a password change,
+email change, role change, deactivation, remediation, or deletion is refused, so a stolen refresh
+token cannot chain past it. In `stateless`, where nothing else is tracked, a logout alone does not
+end the refresh token; it lives until it expires.
+
+**One session per account.** An account keeps one session row, and each login replaces it. In
+`stateful`, a login on another browser or device therefore ends the earlier one's session at the
+issuer, as `jti-status` consumers already did; that browser signs in again.
+
+### Logout
+
+`POST /login/logout/` authenticates the caller with the access token and ends **its own session
+family**: the family starts at login (the `sid` claim), and every refresh keeps it. In `stateful`
+and `hybrid` logout deletes that family's session row whatever its current JTI, so a refresh that
+raced the logout from another tab cannot keep the session alive, and revokes its JTIs through the
+durable outbox. A newer login of the same account (another family) is untouched.
+
+The `refresh_token` cookie is decoded before anything is revoked:
+
+- no cookie, or a cookie of the same account and family: that family ends, and the cookie is
+  cleared;
+- a cookie of **another account, or another family of the same account** (a stale tab beside a
+  newer login's cookie): only the caller's own family ends; the cookie, its refresh token, and its
+  session are left intact, and the cookie is not cleared;
+- an access token that does not verify: a valid cookie ends its own family; nothing is revoked on
+  the strength of a token whose subject and family the request did not prove.
+
+Logout answers `200` in every case above, including without a cookie. A token issued before
+`2.4.0` carries no `sid`; its logout ends the session row holding its JTI until it expires. In
+`stateless` the issuer keeps no session, so logout only clears the cookie, and only when the cookie
+names the caller.
 
 ### Email change
 
@@ -1042,7 +1088,8 @@ Self-service (`DELETE /profile/delete/me/`) and admin (`DELETE /users/delete/{us
 run the same transaction: privileged-action audit row, [deletion tombstone](#deletion-tombstones),
 session revocation, and the durable outbox effects, then the `user.deleted` event. Every token
 minted for the deleted subject is revoked for `jti-status` and the consumers that follow it; the
-issuer itself honours an issued access token until expiry outside `stateful` (see
+issuer's sensitive routes refuse it in every mode, and its other routes honour an issued access
+token until expiry outside `stateful` (see
 [Revocation and token modes](#revocation-and-token-modes)).
 
 Only an **administrator** deleting **another** GOOGLE account also bans its Google identity: it

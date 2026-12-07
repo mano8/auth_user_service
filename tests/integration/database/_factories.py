@@ -25,6 +25,7 @@ from auth_user_service.db_models.api_keys import ApiKey, ApiKeyAudience
 from auth_user_service.db_models.sessions import ClientSession, ClientSessionCreate
 from auth_user_service.db_models.users import User
 from auth_user_service.services.client_sessions import SessionController
+from auth_user_service.services.freshness import TokenEvidence
 
 
 def jti(label: str) -> str:
@@ -98,6 +99,34 @@ def issue_session(
             jwt_expires_at=now + timedelta(hours=1),
             refresh_expires_at=now + timedelta(days=7),
         ),
+    )
+
+
+def login_actor(session: Session, user: User) -> TokenEvidence:
+    """Log *user* in for real and return the evidence its token would carry.
+
+    Every privileged mutation re-decides its actor under the row lock (S1D),
+    so a Layer B actor must hold a current session row: a phantom actor id is
+    refused exactly as a superseded token would be.
+    """
+    family = uuid.uuid4().hex
+    now = aware_utc()
+    row = SessionController.create_client_session(
+        session=session,
+        current_user=user,
+        session_data=ClientSessionCreate(
+            jwt_jti=str(uuid.uuid4()),
+            refresh_token_hash="r" * 64,
+            jwt_expires_at=now + timedelta(hours=1),
+            refresh_expires_at=now + timedelta(days=7),
+        ),
+        session_family=family,
+    )
+    return TokenEvidence(
+        user_id=user.id,
+        jti=row.jwt_jti,
+        generation=row.auth_generation,
+        family=family,
     )
 
 

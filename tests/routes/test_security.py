@@ -25,6 +25,7 @@ from auth_user_service.routes.security import (
     superuser_probe,
 )
 from auth_user_service.services.audit import RetentionWindow, record_privileged_action
+from tests.utils.fresh import fresh_user, stale_evidence
 
 
 def _user() -> MagicMock:
@@ -297,6 +298,41 @@ class TestReadAuditLog:
 
 
 class TestPurgeAuditLogRoute:
+    def test_superseded_token_purges_nothing_401(self, db_session, superuser) -> None:
+        """A stale superadmin token deletes no evidence (S1D, N89)."""
+        actor = MagicMock()
+        actor.id = superuser.id
+        actor.role = superuser.role
+        actor.evidence.return_value = stale_evidence(superuser)
+        redis = MagicMock()
+        redis.eval.return_value = [1]
+
+        with pytest.raises(HTTPException) as exc_info:
+            purge_audit_log(
+                session=db_session,
+                redis=redis,
+                payload=AuditPurgeRequest(window=RetentionWindow.THREE_MONTHS),
+                current_user=actor,
+            )
+        assert exc_info.value.status_code == 401
+
+    def test_demoted_superadmin_row_purges_nothing_403(
+        self, db_session, sample_user
+    ) -> None:
+        """A superadmin token whose stored row is a USER is refused (S1D)."""
+        actor = fresh_user(db_session, sample_user)
+        redis = MagicMock()
+        redis.eval.return_value = [1]
+
+        with pytest.raises(HTTPException) as exc_info:
+            purge_audit_log(
+                session=db_session,
+                redis=redis,
+                payload=AuditPurgeRequest(window=RetentionWindow.THREE_MONTHS),
+                current_user=actor,
+            )
+        assert exc_info.value.status_code == 403
+
     def test_route_registration_and_guard(self) -> None:
         from auth_user_service.core.deps import get_current_active_superuser
         from auth_user_service.routes.security import router
@@ -309,8 +345,10 @@ class TestPurgeAuditLogRoute:
         ]
         assert get_current_active_superuser in dependants
 
-    def test_superadmin_purge_removes_only_expired_rows(self, db_session) -> None:
-        actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
+    def test_superadmin_purge_removes_only_expired_rows(
+        self, db_session, superuser
+    ) -> None:
+        actor = fresh_user(db_session, superuser)
         redis = MagicMock()
         redis.eval.return_value = [1]
 
@@ -324,8 +362,8 @@ class TestPurgeAuditLogRoute:
         assert result.window == RetentionWindow.THREE_MONTHS
         assert result.removed == 0
 
-    def test_window_below_floor_returns_400(self, db_session) -> None:
-        actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
+    def test_window_below_floor_returns_400(self, db_session, superuser) -> None:
+        actor = fresh_user(db_session, superuser)
         redis = MagicMock()
         redis.eval.return_value = [1]
 
@@ -457,8 +495,8 @@ class TestPurgeApiKeysRoute:
         assert result.window == RetentionWindow.ONE_YEAR
         assert result.removed == 1
 
-    def test_window_below_floor_returns_400(self, db_session) -> None:
-        actor = _principal(RoleType.SUPERADMIN, is_superuser=True)
+    def test_window_below_floor_returns_400(self, db_session, superuser) -> None:
+        actor = fresh_user(db_session, superuser)
         redis = MagicMock()
         redis.eval.return_value = [1]
 

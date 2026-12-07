@@ -40,6 +40,7 @@ from auth_user_service.services.reauth import (
 )
 from tests.conftest import TEST_PASSWORD
 from tests.security._reauth import RecordingGate
+from tests.utils.fresh import fresh_user
 
 pytestmark = pytest.mark.security
 
@@ -126,7 +127,7 @@ def _change_password(db_session, user, redis, ip, current: str) -> int:
             session=db_session,
             redis=redis,
             body=UpdatePassword(current_password=current, new_password=_NEW_PASSWORD),
-            current_user=user,
+            current_user=fresh_user(db_session, user),
         )
     except HTTPException as exc:
         db_session.rollback()
@@ -140,7 +141,7 @@ def _change_email(db_session, user, redis, ip, current: str) -> int:
             request=_request(ip),
             session=db_session,
             redis=redis,
-            current_user=user,
+            current_user=fresh_user(db_session, user),
             user_in=UserUpdateMe(
                 email=f"new_{uuid.uuid4().hex[:8]}@example.com",
                 current_password=current,
@@ -250,7 +251,7 @@ def test_429_carries_the_documented_detail_and_log_line(
             body=UpdatePassword(
                 current_password=TEST_PASSWORD, new_password=_NEW_PASSWORD
             ),
-            current_user=sample_user,
+            current_user=fresh_user(db_session, sample_user),
         )
     assert exc.value.status_code == 429
     assert exc.value.detail == REAUTH_RATE_LIMITED_DETAIL
@@ -291,7 +292,7 @@ def test_email_change_without_current_password_is_not_an_attempt(
             request=_request(IP_X),
             session=db_session,
             redis=redis,
-            current_user=sample_user,
+            current_user=fresh_user(db_session, sample_user),
             user_in=UserUpdateMe(email="nopass@example.com"),
         )
     assert exc.value.status_code == 400
@@ -304,7 +305,7 @@ def test_profile_update_without_email_change_is_not_throttled(db_session, sample
         request=_request(IP_X),
         session=db_session,
         redis=redis,
-        current_user=sample_user,
+        current_user=fresh_user(db_session, sample_user),
         user_in=UserUpdateMe(full_name="Only A Name"),
     )
     assert redis.counts == {}

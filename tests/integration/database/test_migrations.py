@@ -332,8 +332,15 @@ def test_downgrade_to_baseline_then_upgrade_round_trip(
     """
     command.upgrade(alembic_config, "head")
 
-    # Every chain ends in the identity-block revision (S1A); it drops only its
-    # own table.
+    # Every chain ends in the session-family revision (S1D); it drops only its
+    # own column.
+    assert "session_family" in column_names(empty_database, ClientSession.__tablename__)
+    command.downgrade(alembic_config, "-1")
+    assert "session_family" not in column_names(
+        empty_database, ClientSession.__tablename__
+    )
+
+    # Then the identity-block revision (S1A); it drops only its own table.
     command.downgrade(alembic_config, "-1")
     assert IdentityBlock.__tablename__ not in table_names(empty_database)
 
@@ -378,6 +385,7 @@ def test_downgrade_to_baseline_then_upgrade_round_trip(
     assert has_check_constraint(empty_database, User.__tablename__, _CHECK_NAME)
     assert PrivilegedActionAudit.__tablename__ in table_names(empty_database)
     assert IdentityBlock.__tablename__ in table_names(empty_database)
+    assert "session_family" in column_names(empty_database, ClientSession.__tablename__)
     with empty_database.connect() as conn:
         seeded = conn.execute(
             sa.text(

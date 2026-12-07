@@ -4,10 +4,14 @@ from typing import Any, NoReturn
 from fastapi import APIRouter, HTTPException, Request
 
 from auth_user_service.core.client_ip import resolve_client_ip
-from auth_user_service.core.deps import CurrentUser, RedisDep, SessionDep
+from auth_user_service.core.deps import (
+    CurrentUser,
+    CurrentUserFresh,
+    RedisDep,
+    SessionDep,
+)
 from auth_user_service.db_models.users import (
     UpdatePassword,
-    User,
     UserPublic,
     UserUpdateMe,
 )
@@ -33,8 +37,15 @@ from auth_user_service.services.reauth import (
     ReauthRateLimited,
     ReauthUnavailable,
 )
-from auth_user_service.services.role_admin import delete_user_account
-from auth_sdk_m8.authorization import has_superuser_privileges
+from auth_user_service.services.actor_lock import lock_fresh_actor
+from auth_user_service.services.freshness import (
+    SESSION_REVOKED_DETAIL,
+    StaleCredential,
+)
+from auth_user_service.services.role_admin import (
+    SuperuserSelfDeletion,
+    delete_user_account,
+)
 from auth_sdk_m8.controllers.base import BaseController
 from auth_sdk_m8.models.shared import Message
 from auth_sdk_m8.schemas.user_events import UserDeletedEvent
@@ -57,6 +68,11 @@ def _raise_for_throttle(ex: Exception) -> NoReturn:
     raise HTTPException(status_code=503, detail=REAUTH_UNAVAILABLE_DETAIL) from ex
 
 
+def _session_revoked(ex: StaleCredential) -> NoReturn:
+    """The actor's token went stale before the row lock was taken (S1D)."""
+    raise HTTPException(status_code=401, detail=SESSION_REVOKED_DETAIL) from ex
+
+
 @router.patch(
     "/update/me/",
     response_model=ResponseUser,
@@ -67,7 +83,7 @@ def update_user_me(
     request: Request,
     session: SessionDep,
     redis: RedisDep,
-    current_user: CurrentUser,
+    current_user: CurrentUserFresh,
     user_in: UserUpdateMe,
 ) -> Any:
     """
@@ -77,13 +93,13 @@ def update_user_me(
     refused for GOOGLE accounts. An applied change clears ``email_verified`` and
     revokes every session, this one included, so the client signs in again.
     Each ``current_password`` attempt is throttled per account and per client
-    IP before the password is checked (``429``).
+    IP before the password is checked (``429``). A superseded or stale token
+    is refused (``401``), and the decision is re-applied under the account's
+    row lock, which the update commits with (S1D).
     """
 
     try:
-        db_user = session.get(User, current_user.id)
-        if db_user is None:
-            raise HTTPException(status_code=404, detail="User not found")
+        db_user = lock_fresh_actor(session, current_user.evidence()).actor
         result = ProfileController.update_me(
             session,
             db_user,
@@ -93,6 +109,8 @@ def update_user_me(
         return ResponseUser(success=True, user=result.user)
     except (ReauthRateLimited, ReauthUnavailable) as ex:
         _raise_for_throttle(ex)
+    except StaleCredential as ex:
+        _session_revoked(ex)
     except EmailChangeNotAllowed as ex:
         raise HTTPException(
             status_code=403,
@@ -109,8 +127,6 @@ def update_user_me(
         raise HTTPException(
             status_code=409, detail="User with this email already exists"
         ) from ex
-    except HTTPException:
-        raise
     except Exception as ex:
         return handle_route_exception(ex=ex, session=session)
 
@@ -126,7 +142,7 @@ def update_password_me(
     session: SessionDep,
     redis: RedisDep,
     body: UpdatePassword,
-    current_user: CurrentUser,
+    current_user: CurrentUserFresh,
 ) -> Any:
     """
     Update own password.
@@ -135,12 +151,12 @@ def update_password_me(
     applied change bumps ``auth_generation`` and revokes every session, this
     one included, so the client signs in again with the new password (``D-c``).
     Each attempt is throttled per account and per client IP before the current
-    password is checked (``429``).
+    password is checked (``429``). A superseded or stale token is refused
+    (``401``), and the decision is re-applied under the account's row lock,
+    which the change commits with (S1D).
     """
     try:
-        db_user = session.get(User, current_user.id)
-        if db_user is None:
-            raise HTTPException(status_code=404, detail="User not found")
+        db_user = lock_fresh_actor(session, current_user.evidence()).actor
         PasswordController.change_own_password(
             session,
             db_user,
@@ -151,6 +167,8 @@ def update_password_me(
         return Message(message="Password updated successfully")
     except (ReauthRateLimited, ReauthUnavailable) as ex:
         _raise_for_throttle(ex)
+    except StaleCredential as ex:
+        _session_revoked(ex)
     except PasswordNotAllowed as ex:
         raise HTTPException(status_code=403, detail=PASSWORD_NOT_ALLOWED_DETAIL) from ex
     except IncorrectCurrentPassword as ex:
@@ -160,8 +178,6 @@ def update_password_me(
             status_code=400,
             detail="New password cannot be the same as the current one",
         ) from ex
-    except HTTPException:
-        raise
     except Exception as ex:
         return handle_route_exception(ex=ex, session=session)
 
@@ -179,34 +195,34 @@ def read_user_me(current_user: CurrentUser) -> Any:
     response_model=Message,
     responses=BaseController.get_error_responses(),
 )
-def delete_user_me(session: SessionDep, current_user: CurrentUser) -> Any:
+def delete_user_me(session: SessionDep, current_user: CurrentUserFresh) -> Any:
     """
     Delete own user.
 
     Tombstones the subject and revokes every session and token minted for it.
+    The token is re-decided under the account's row lock, and the **stored**
+    role decides whether the account is a superuser, who may not delete
+    themselves here (S1D).
     """
     try:
-        if has_superuser_privileges(current_user.role, current_user.is_superuser):
-            raise HTTPException(
-                status_code=403,
-                detail="Super users are not allowed to delete themselves",
-            )
-        db_user = session.get(User, current_user.id)
-        if db_user is None:
-            raise HTTPException(status_code=404, detail="User not found")
-        user_id = str(db_user.id)
+        user_id = str(current_user.id)
         # The same transaction as an admin deletion (tombstone, session
         # revocation, durable outbox effects), minus the identity block: a user
         # who deletes their own account may come back (D-j).
         delete_user_account(
             session=session,
-            actor_id=current_user.id,
-            actor_role=current_user.role,
-            db_user=db_user,
+            actor=current_user.evidence(),
+            target_id=current_user.id,
+            self_service=True,
         )
         emit(EVENT_USER_DELETED, UserDeletedEvent(user_id=user_id).model_dump())
         return Message(message="User deleted successfully")
-    except HTTPException:
-        raise
+    except StaleCredential as ex:
+        _session_revoked(ex)
+    except SuperuserSelfDeletion as ex:
+        raise HTTPException(
+            status_code=403,
+            detail="Super users are not allowed to delete themselves",
+        ) from ex
     except Exception as ex:
         return handle_route_exception(ex=ex, session=session)

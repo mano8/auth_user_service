@@ -223,6 +223,7 @@ class TestCreateAuthTokens:
         user.email_verified = True
         user.is_superuser = False
         user.role = "user"
+        user.auth_generation = 1
 
         access_token, refresh_token, jti = AuthController.create_auth_tokens(user=user)
 
@@ -268,6 +269,7 @@ class TestCreateAuthTokens:
         user.email_verified = True
         user.is_superuser = False
         user.role = "user"
+        user.auth_generation = 1
 
         _, _, jti = AuthController.create_auth_tokens(user=user)
 

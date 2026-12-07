@@ -41,6 +41,8 @@ from auth_user_service.services.role_admin import (
     reject_combined_credential_change,
 )
 from tests.conftest import TEST_PASSWORD
+from auth_user_service.services.actor_lock import lock_fresh_actor
+from tests.utils.fresh import login_session, fresh_user
 
 pytestmark = pytest.mark.security
 
@@ -122,7 +124,7 @@ def test_combined_change_is_refused_and_writes_nothing(
     with pytest.raises(HTTPException) as exc:
         update_current_user(
             session=db_session,
-            current_user=actor,
+            current_user=fresh_user(db_session, actor),
             user_id=target.id,
             user_in=UserUpdate(
                 email=f"moved_{uuid.uuid4().hex[:8]}@example.com",
@@ -146,7 +148,7 @@ def test_echoed_email_with_password_is_one_password_change(
 
     result = update_current_user(
         session=db_session,
-        current_user=actor,
+        current_user=fresh_user(db_session, actor),
         user_id=target.id,
         user_in=UserUpdate(email=target.email.upper(), password=_NEW_PASSWORD),
     )
@@ -167,7 +169,7 @@ def test_email_alone_still_changes_and_revokes(db_session, sample_user, superuse
 
     result = update_current_user(
         session=db_session,
-        current_user=superuser,
+        current_user=fresh_user(db_session, superuser),
         user_id=sample_user.id,
         user_in=UserUpdate(email=new_email),
     )
@@ -184,7 +186,7 @@ def test_password_alone_still_changes_and_revokes(db_session, sample_user, super
 
     update_current_user(
         session=db_session,
-        current_user=superuser,
+        current_user=fresh_user(db_session, superuser),
         user_id=sample_user.id,
         user_in=UserUpdate(password=_NEW_PASSWORD),
     )
@@ -203,7 +205,7 @@ def test_route_fast_fail_runs_before_the_service(db_session, sample_user, superu
     ):
         update_current_user(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_id=sample_user.id,
             user_in=UserUpdate(email="x_" + sample_user.email, password=_NEW_PASSWORD),
         )
@@ -220,7 +222,7 @@ def test_service_refusal_is_mapped_to_400_too(db_session, sample_user, superuser
     ):
         update_current_user(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_id=sample_user.id,
             user_in=UserUpdate(email="y_" + sample_user.email, password=_NEW_PASSWORD),
         )
@@ -268,8 +270,7 @@ def test_locked_row_decides_against_a_stale_route_copy(
     with pytest.raises(CombinedCredentialChange):
         change_user_authorization(
             session=db_session,
-            actor_id=superuser.id,
-            actor_role=RoleType.SUPERADMIN,
+            actor=login_session(db_session, superuser),
             db_user=sample_user,
             user_in=UserUpdate(email=old_email, password=_NEW_PASSWORD),
         )
@@ -288,45 +289,38 @@ def test_generation_bump_reads_the_locked_row(db_session, sample_user, superuser
 
     result = change_user_authorization(
         session=db_session,
-        actor_id=superuser.id,
-        actor_role=RoleType.SUPERADMIN,
+        actor=login_session(db_session, superuser),
         db_user=sample_user,
         user_in=UserUpdate(password=_NEW_PASSWORD),
     )
     assert result.auth_generation == loaded_generation + 2
 
 
-def test_profile_only_update_takes_no_row_lock(db_session, sample_user, superuser):
-    with patch("auth_user_service.services.role_admin._lock_user_row") as lock:
-        change_user_authorization(
-            session=db_session,
-            actor_id=superuser.id,
-            actor_role=RoleType.SUPERADMIN,
-            db_user=sample_user,
-            user_in=UserUpdate(full_name="Renamed"),
-        )
-    lock.assert_not_called()
-
-
 @pytest.mark.parametrize(
     "update",
     [
+        UserUpdate(full_name="Renamed"),
         UserUpdate(email="locked@example.com"),
         UserUpdate(password=_NEW_PASSWORD),
     ],
 )
-def test_credential_update_takes_the_row_lock(
+def test_every_update_locks_actor_and_target(
     db_session, sample_user, superuser, update
 ):
-    with patch("auth_user_service.services.role_admin._lock_user_row") as lock:
+    """S1D (N89) generalizes S1B's credential lock: every update persists
+    something, so every one locks the actor and the target in one statement."""
+    with patch(
+        "auth_user_service.services.role_admin.lock_fresh_actor",
+        wraps=lock_fresh_actor,
+    ) as lock:
         change_user_authorization(
             session=db_session,
-            actor_id=superuser.id,
-            actor_role=RoleType.SUPERADMIN,
+            actor=login_session(db_session, superuser),
             db_user=sample_user,
             user_in=update,
         )
     lock.assert_called_once()
+    assert list(lock.call_args.kwargs["target_ids"]) == [sample_user.id]
 
 
 # ── self-service ──────────────────────────────────────────────────────────────
@@ -345,7 +339,7 @@ def test_password_key_on_self_service_update_is_ignored(db_session, sample_user)
         request=request,
         session=db_session,
         redis=redis,
-        current_user=sample_user,
+        current_user=fresh_user(db_session, sample_user),
         user_in=UserUpdateMe.model_validate(
             {"full_name": "Renamed", "password": _NEW_PASSWORD}
         ),

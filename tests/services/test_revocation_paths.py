@@ -47,6 +47,7 @@ from auth_user_service.services.role_admin import (
     delete_user_account,
 )
 from auth_user_service.services.security_preflight import SecurityRepairController
+from tests.utils.fresh import login_session
 
 
 @pytest.fixture
@@ -357,8 +358,7 @@ class TestRoleChangeAndActivation:
 
         result = change_user_authorization(
             session=db_session,
-            actor_id=superuser.id,
-            actor_role=RoleType.SUPERADMIN,
+            actor=login_session(db_session, superuser),
             db_user=sample_user,
             user_in=UserUpdate(role=RoleType.ADMIN),
         )
@@ -375,8 +375,7 @@ class TestRoleChangeAndActivation:
 
         change_user_authorization(
             session=db_session,
-            actor_id=superuser.id,
-            actor_role=RoleType.SUPERADMIN,
+            actor=login_session(db_session, superuser),
             db_user=sample_user,
             user_in=UserUpdate(is_active=False),
         )
@@ -384,8 +383,7 @@ class TestRoleChangeAndActivation:
 
         change_user_authorization(
             session=db_session,
-            actor_id=superuser.id,
-            actor_role=RoleType.SUPERADMIN,
+            actor=login_session(db_session, superuser),
             db_user=sample_user,
             user_in=UserUpdate(is_active=True),
         )
@@ -407,9 +405,8 @@ class TestDeletion:
 
         delete_user_account(
             session=db_session,
-            actor_id=superuser.id,
-            actor_role=RoleType.SUPERADMIN,
-            db_user=sample_user,
+            actor=login_session(db_session, superuser),
+            target_id=sample_user.id,
         )
 
         assert _row_for(db_session, issued.jwt_jti) is None

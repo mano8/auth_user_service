@@ -45,6 +45,7 @@ from auth_user_service.services.password import (
 from auth_user_service.services.role_admin import change_user_authorization
 from tests.conftest import TEST_PASSWORD
 from tests.security._reauth import RecordingGate
+from tests.utils.fresh import login_session, fresh_user
 
 pytestmark = pytest.mark.security
 
@@ -235,8 +236,7 @@ def test_admin_set_revokes_and_is_audited(
     with caplog.at_level("INFO", logger=password_module.logger.name):
         result = change_user_authorization(
             session=db_session,
-            actor_id=superuser.id,
-            actor_role=RoleType.SUPERADMIN,
+            actor=login_session(db_session, superuser),
             db_user=sample_user,
             user_in=UserUpdate(password=_NEW_PASSWORD),
         )
@@ -272,8 +272,7 @@ def test_admin_set_bumps_once_with_other_transitions(
 
     result = change_user_authorization(
         session=db_session,
-        actor_id=superuser.id,
-        actor_role=RoleType.SUPERADMIN,
+        actor=login_session(db_session, superuser),
         db_user=sample_user,
         user_in=UserUpdate(password=_NEW_PASSWORD, role=RoleType.ADMIN),
     )
@@ -293,8 +292,7 @@ def test_admin_cannot_give_a_google_account_a_password(
     with pytest.raises(PasswordNotAllowed):
         change_user_authorization(
             session=db_session,
-            actor_id=superuser.id,
-            actor_role=RoleType.SUPERADMIN,
+            actor=login_session(db_session, superuser),
             db_user=google_user,
             user_in=UserUpdate(password=_NEW_PASSWORD, provider=claimed),
         )
@@ -312,7 +310,7 @@ def test_admin_route_maps_google_refusal_to_403(
     with pytest.raises(HTTPException) as exc:
         update_current_user(
             session=db_session,
-            current_user=superuser,
+            current_user=fresh_user(db_session, superuser),
             user_id=google_user.id,
             user_in=UserUpdate(password=_NEW_PASSWORD),
         )
@@ -330,8 +328,7 @@ def test_admin_update_without_password_keeps_the_hash(
 
     result = change_user_authorization(
         session=db_session,
-        actor_id=superuser.id,
-        actor_role=RoleType.SUPERADMIN,
+        actor=login_session(db_session, superuser),
         db_user=sample_user,
         user_in=UserUpdate(full_name="Profile Only"),
     )

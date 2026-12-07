@@ -21,6 +21,7 @@ from auth_user_service.db_models.sessions import ClientSessionCreate, ClientSess
 from auth_user_service.core.config import settings
 from auth_user_service.core.key_ids import derive_kid
 from auth_user_service.core.security import SecurityHelper
+from auth_user_service.core.session_claims import SessionClaims
 
 from fastapi import HTTPException
 
@@ -218,16 +219,25 @@ class AuthController:
         """Whether the refreshed session lineage is still current for *user* (3.4).
 
         A refresh racing a revocation must not preserve a superseded session
-        lineage. The lineage is current only when its ``ClientSession`` row still
-        exists and its stamped ``auth_generation`` equals the owner's current
-        generation; a missing row, or a stale/absent stamp (legacy ``NULL``
-        generations are treated as revoked, 3.5.1), means the lineage has been
-        revoked. Callers apply this only when sessions are tracked
+        lineage. The lineage is current only when *user*'s ``ClientSession`` row
+        with that JTI still exists and its stamped ``auth_generation`` equals
+        the owner's current generation; a missing row, or a stale/absent stamp
+        (legacy ``NULL`` generations are treated as revoked, 3.5.1), means the
+        lineage has been revoked. The row is looked up by its owner first (the
+        indexed ``user_id``; ``jwt_jti`` has no index) with a locking read, so
+        on MySQL/MariaDB ``REPEATABLE READ`` it sees a logout or revocation
+        that committed while this refresh waited for the owner's row lock
+        (S1D). Callers apply this only when sessions are tracked
         (non-stateless); a stateless deployment keeps no lineage and relies on
-        the persisted-claim re-read to converge the role at the next refresh.
+        the ``gen`` claim (:meth:`refresh_generation_is_current`).
         """
         client_session = session.exec(
-            select(ClientSession).where(col(ClientSession.jwt_jti) == session_jti)
+            select(ClientSession)
+            .where(
+                col(ClientSession.user_id) == user.id,
+                col(ClientSession.jwt_jti) == session_jti,
+            )
+            .with_for_update()
         ).first()
         if client_session is None:
             return False
@@ -236,12 +246,38 @@ class AuthController:
         )
 
     @staticmethod
-    def create_auth_tokens(user: User) -> tuple[str, str, str]:
+    def refresh_generation_is_current(
+        *, user: User, token_generation: Optional[int]
+    ) -> bool:
+        """Whether a refresh token's ``gen`` claim allows a refresh (S1D, N70).
+
+        In every mode, a ``gen`` that differs from the owner's current
+        generation is refused, so a refresh token cannot be chained past a
+        password change, reset, deletion, or remediation. A token without
+        ``gen`` was issued before the upgrade: ``stateless`` refuses it (one
+        re-login after the upgrade), because nothing else would bind it;
+        ``stateful``/``hybrid`` accept it, because their lineage check already
+        decides, until those tokens expire.
+        """
+        if token_generation is None:
+            return not settings.is_stateless
+        return token_generation == user.auth_generation
+
+    @staticmethod
+    def create_auth_tokens(
+        user: User, *, session_family: Optional[str] = None
+    ) -> tuple[str, str, str]:
         """
         Create authentication tokens for a user.
 
+        Both tokens carry ``gen`` (the owner's ``auth_generation``) and, when
+        *session_family* is given, ``sid`` (S1D). ``stateless`` callers pass no
+        family: that mode keeps no session row.
+
         Args:
             user (User): The user object for whom to create tokens.
+            session_family: The session family (``sid``): new at login, the
+                presented one on rotation.
 
         Returns:
             str: The JWT access token.
@@ -277,6 +313,7 @@ class AuthController:
         access_token_expires, refresh_token_expires = AuthController.get_tokens_expire()
         algo = settings.ACCESS_TOKEN_ALGORITHM
         access_signing_secret = _resolve_access_secret(algo)
+        session_claims = SessionClaims(gen=user.auth_generation, sid=session_family)
 
         access_token, jti = SecurityHelper.create_access_token(
             data=TokenAccessData(
@@ -295,6 +332,7 @@ class AuthController:
             issuer=settings.TOKEN_ISSUER or None,
             audience=settings.TOKEN_AUDIENCE or None,
             kid=_resolve_kid(algo),
+            session_claims=session_claims,
         )
         refresh_token, _ = SecurityHelper.create_refresh_token(
             data=TokenMinimalData(
@@ -307,6 +345,7 @@ class AuthController:
                 algorithm=settings.REFRESH_TOKEN_ALGORITHM,
             ),
             jti=jti,
+            session_claims=session_claims,
         )
         return access_token, refresh_token, jti
 
@@ -318,8 +357,9 @@ class AuthController:
         jti: str,
         refresh_token: str,
         external_token: Optional[ExternalTokensData] = None,
+        session_family: Optional[str] = None,
     ) -> ClientSession:
-        """Add or update client session."""
+        """Add or update client session, recording its family (S1D)."""
         access_token_expires, refresh_token_expires = AuthController.get_tokens_expire()
         external_access, external_refresh, external_expires = None, None, None
         if external_token is not None:
@@ -351,5 +391,6 @@ class AuthController:
             session=session,
             current_user=user,
             session_data=session_data,
+            session_family=session_family,
         )
         return session_item
