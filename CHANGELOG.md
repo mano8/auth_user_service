@@ -14,7 +14,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased]
+## [2.4.0] - 2026-12-07
 
 Account-security release: Google login is bound to the Google identity
 and to the account state (`S1`, findings `N1` and `N2`), the gaps found
@@ -391,6 +391,10 @@ so they can be applied ahead of the rollout.
 - A new Google account's email is normalized before the collision lookup and
   stored normalized. Its `email_verified` is always `true`, because only a
   verified Google email gets this far.
+- **Compose stacks pinned to `tepochtli/fa-auth-m8:2.4.0`**: `hardened_m8`
+  (base + `production`) and `vault_dev_m8`, with `README.md`, `DOCKERHUB.md`
+  and the stack READMEs. Their `auth.env` templates set `TRUSTED_PROXY_IPS`,
+  which a `2.3.0` image refuses at startup.
 
 ### Fixed
 

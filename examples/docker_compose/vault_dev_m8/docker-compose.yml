@@ -255,8 +255,8 @@ services:
   auth_user_service:
     # Published image — no local build required.
     # For production, pin to a specific release instead of latest:
-    #   tepochtli/fa-auth-m8:2.3.0
-    image: tepochtli/fa-auth-m8:2.3.0
+    #   tepochtli/fa-auth-m8:2.4.0
+    image: tepochtli/fa-auth-m8:2.4.0
     env_file:
       - ./auth.env
     environment:
