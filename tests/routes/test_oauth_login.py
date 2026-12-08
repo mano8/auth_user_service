@@ -19,9 +19,11 @@ from auth_user_service.routes.oauth import (
     _AUTH_CODE_PAYLOAD_MAX,
     ExchangeRequest,
     _build_cors_origin_regex,
-    _uri_prefix_match_any,
     _verify_pkce,
     exchange_auth_code,
+)
+from auth_user_service.routes.oauth_redirect import (
+    uri_prefix_match_any as _uri_prefix_match_any,
 )
 from auth_user_service.routes.oauth_login import get_google_login_url
 from tests.utils.oauth import empty_registry, google_registry

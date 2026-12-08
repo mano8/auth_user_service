@@ -1988,7 +1988,7 @@ Enabled with `METRICS_ENABLED=true`. The metric prefix is derived from `API_PREF
 | auth | `{prefix}auth_token_refresh_total` | Counter | result: success \| invalid \| revoked \| rate_limited |
 | auth | `{prefix}auth_logout_total` | Counter | — |
 | auth | `{prefix}auth_token_validation_failures_total` | Counter | reason: invalid \| revoked \| inactive |
-| auth | `{prefix}auth_oauth_attempts_total` | Counter | provider (an enabled provider id), result: success \| failed \| refused_<reason> |
+| auth | `{prefix}auth_oauth_attempts_total` | Counter | provider (an enabled provider id), result: success \| failed \| `refused_<reason>` |
 | auth | `{prefix}auth_revocation_failure_total` | Counter | operation: access_blacklist \| refresh_allowlist \| db_session |
 | auth | `{prefix}auth_degraded_decision_total` | Counter | control: rate_limit \| refresh_validation \| session_write \| access_revocation; mode: fail_open \| fail_closed; reason: redis_unavailable \| revocation_failed |
 | auth | `{prefix}auth_redis_circuit_breaker_open` | Gauge | 1 = Redis unavailable (circuit open), 0 = Redis healthy (circuit closed) |

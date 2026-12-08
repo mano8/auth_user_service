@@ -23,9 +23,6 @@ The Google routes that predate this module (``/google-api/login-url/``,
 deprecated aliases with identical behaviour; they call the handlers below.
 """
 
-import base64
-import hashlib
-import hmac
 import json
 import logging
 import re
@@ -33,7 +30,6 @@ import uuid as _uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, NoReturn, Optional
-from urllib.parse import urlparse
 
 from anyio import to_thread
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, Response
@@ -57,6 +53,13 @@ from auth_user_service.core.config import settings
 from auth_user_service.core.deps import SessionDep, get_redis_client
 from auth_user_service.core.session_claims import new_session_family
 from auth_user_service.db_models.users import User
+from auth_user_service.routes.oauth_redirect import (
+    CHALLENGE_RE as _CHALLENGE_RE,
+    VERIFIER_RE as _VERIFIER_RE,
+    build_cors_origin_regex as _build_cors_origin_regex,
+    validate_redirect_target,
+    verify_pkce as _verify_pkce,
+)
 from auth_user_service.services.actor_lock import LockedOwner, lock_session_owner
 from auth_user_service.services.auth import AuthController
 from auth_user_service.services.client_sessions import SessionController
@@ -102,12 +105,6 @@ _OAUTH_AUTH_ERROR_CODE = "oauth_signin_failed"
 _MAX_CODE_LENGTH = 4096
 _MAX_STATE_LENGTH = 256
 
-# RFC 7636 §4.1 code_challenge (S256, base64url, 43-128 chars).
-_CHALLENGE_RE = re.compile(r"[A-Za-z0-9\-_]{43,128}")
-# RFC 7636 §4.1 code_verifier (unreserved chars, 43-128 chars).
-_VERIFIER_RE = re.compile(r"[A-Za-z0-9\-._~]{43,128}")
-# Web origin schemes require explicit scheme and prefix allowlisting.
-_WEB_SCHEMES = {"http://", "https://"}
 # Maximum sizes for defensive payload caps. The auth-code payload carries the
 # access and the refresh token (S1F), plus bounded user fields.
 _SESSION_PAYLOAD_MAX = 4096
@@ -161,117 +158,9 @@ def require_google(registry: ProviderRegistry) -> OAuthProviderAdapter:
 # ── login URL ────────────────────────────────────────────────────────────────
 
 
-def _build_cors_origin_regex(schemes: list[str]) -> str | None:
-    """Build a CORSMiddleware-compatible regex from scheme list (chrome-extension only)."""
-    if not schemes:
-        return None
-    parts = []
-    for s in schemes:
-        if s == "chrome-extension://":
-            parts.append(r"chrome-extension://[a-z]{32}")
-        else:
-            return None
-    return f"^(?:{'|'.join(parts)})$"
-
-
-def _verify_pkce(verifier: str, challenge: str) -> bool:
-    """Return True if S256 PKCE verifier matches challenge.
-
-    Uses hmac.compare_digest for constant-time comparison so timing cannot
-    distinguish a wrong verifier from other failure modes.
-    """
-    digest = hashlib.sha256(verifier.encode()).digest()
-    computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-    return hmac.compare_digest(computed, challenge)
-
-
 def _validate_redirect_target(redirect_target: str) -> None:
-    """Validate redirect_target string, scheme, and prefix restrictions."""
-    if not redirect_target:
-        raise HTTPException(status_code=400, detail="redirect_target is required.")
-    if len(redirect_target) > 2048:
-        raise HTTPException(status_code=400, detail="redirect_target too long.")
-
-    parsed = urlparse(redirect_target)
-    scheme = f"{parsed.scheme}://"
-
-    if not parsed.netloc:
-        raise HTTPException(
-            status_code=400, detail="redirect_target must include a host."
-        )
-    if scheme not in settings.OAUTH_ALLOWED_REDIRECT_SCHEMES:
-        raise HTTPException(
-            status_code=400, detail="redirect_target scheme not allowed."
-        )
-    environment = getattr(settings, "ENVIRONMENT", "local")
-    if not isinstance(environment, str):
-        environment = "local"
-    strict_raw = getattr(settings, "STRICT_PRODUCTION_MODE", False)
-    strict = strict_raw is True or strict_raw == "true"
-    _is_prod = environment in {"production", "staging"} or strict
-
-    if scheme in _WEB_SCHEMES:
-        if not settings.OAUTH_ALLOWED_REDIRECT_PREFIXES:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "web redirect targets require OAUTH_ALLOWED_REDIRECT_PREFIXES."
-                ),
-            )
-        if scheme == "http://" and not _is_safe_http_redirect(parsed.hostname):
-            raise HTTPException(
-                status_code=400,
-                detail="http redirect targets are limited to localhost.",
-            )
-        if scheme == "http://" and _is_prod:
-            raise HTTPException(
-                status_code=400,
-                detail="http redirect targets are not allowed in production.",
-            )
-    _ext_unpinned = (
-        scheme == "chrome-extension://" and not settings.OAUTH_ALLOWED_REDIRECT_PREFIXES
-    )
-    if _ext_unpinned and _is_prod:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "chrome-extension redirect targets require OAUTH_ALLOWED_REDIRECT_PREFIXES "
-                "in production (set exact extension IDs to prevent open redirect)."
-            ),
-        )
-    if settings.OAUTH_ALLOWED_REDIRECT_PREFIXES and not _uri_prefix_match_any(
-        redirect_target, settings.OAUTH_ALLOWED_REDIRECT_PREFIXES
-    ):
-        raise HTTPException(
-            status_code=400, detail="redirect_target not in allowed prefixes."
-        )
-
-
-def _is_safe_http_redirect(hostname: str | None) -> bool:
-    """Return True when an HTTP redirect host is local development only."""
-    if hostname is None:  # pragma: no cover
-        # Defensive: _validate_redirect_target already rejects an empty
-        # netloc before this helper runs, so a None hostname is unreachable
-        # through the current call chain (3A-2).
-        return False
-    return hostname.lower() in {"localhost", "127.0.0.1", "::1"}
-
-
-def _uri_prefix_match_any(target: str, prefixes: list[str]) -> bool:
-    """Return True if *target* is under any of the given URI prefixes.
-
-    Uses netloc equality (not startswith) to prevent crafted netloc bypass
-    e.g. ``chrome-extension://abc123.evil.com/`` passing a raw-string prefix
-    check against ``chrome-extension://abc123``.
-    """
-    t = urlparse(target)
-    t_path = t.path if t.path.endswith("/") else t.path + "/"
-    for prefix in prefixes:
-        p = urlparse(prefix)
-        p_path = p.path.rstrip("/") + "/"
-        if t.scheme == p.scheme and t.netloc == p.netloc and t_path.startswith(p_path):
-            return True
-    return False
+    """Apply the redirect-target policy with this module's settings."""
+    validate_redirect_target(redirect_target, settings)
 
 
 def _build_session_payload(
