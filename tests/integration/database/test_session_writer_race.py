@@ -21,7 +21,7 @@ it):
   nothing. In the other order the set waits, and revokes the session.
 
 The real routes run (password login, refresh) or the callback's own locked
-section (``_open_google_session``); only Redis and the limiters are stubbed.
+section (``_open_oauth_session``); only Redis and the limiters are stubbed.
 """
 
 from __future__ import annotations
@@ -46,13 +46,18 @@ from auth_sdk_m8.schemas.base import AuthProviderType
 from auth_user_service.core.security import SecurityHelper
 from auth_user_service.db_models.sessions import ClientSession
 from auth_user_service.db_models.users import User, UserUpdate
-from auth_user_service.routes import google_auth
+from auth_user_service.routes import oauth as google_auth
 from auth_user_service.routes.login import (
     _presented_access,
     login_access_token,
     login_refresh_token,
 )
 from auth_user_service.schemas.google import OAuthGoogleToken
+from auth_user_service.services.oauth_providers import ProviderLogin
+from auth_user_service.services.oauth_providers.google import (
+    google_identity,
+    google_tokens,
+)
 from auth_user_service.services import logout as logout_service
 from auth_user_service.services.auth import AuthController
 from auth_user_service.services.freshness import TokenEvidence
@@ -235,7 +240,10 @@ def _google_token(user: User) -> OAuthGoogleToken:
 def _google_callback(engine: sa.Engine, token: OAuthGoogleToken) -> str:
     """The callback's locked section; return the refresh token it minted."""
     with Session(engine) as session:
-        return google_auth._open_google_session(session, token).refresh_token
+        login = ProviderLogin(
+            identity=google_identity(token), tokens=google_tokens(token)
+        )
+        return google_auth._open_oauth_session(session, login).refresh_token
 
 
 def _password_user(engine: sa.Engine) -> tuple[uuid.UUID, str]:

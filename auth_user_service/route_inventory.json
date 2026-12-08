@@ -33,7 +33,7 @@
     "exposure": "public",
     "in_openapi": true,
     "traefik_router": "public",
-    "note": "OAuth2 code exchange — public, no prior auth required"
+    "note": "OAuth2 code exchange — public, no prior auth required (deprecated alias of the /oauth route)"
   },
   {
     "path": "/user/google-api/login-url/",
@@ -42,7 +42,7 @@
     "exposure": "public",
     "in_openapi": true,
     "traefik_router": "public",
-    "note": "Build OAuth2 authorization URL — public"
+    "note": "Build OAuth2 authorization URL — public (deprecated alias of the /oauth route)"
   },
   {
     "path": "/user/google-auth/oauth-callback/",
@@ -51,7 +51,43 @@
     "exposure": "public",
     "in_openapi": true,
     "traefik_router": "public",
-    "note": "Google OAuth callback — public redirect target"
+    "note": "Google OAuth callback — public redirect target (deprecated alias of the /oauth route)"
+  },
+  {
+    "path": "/user/oauth/exchange/",
+    "method": "POST",
+    "tag": "oauth",
+    "exposure": "public",
+    "in_openapi": true,
+    "traefik_router": "public",
+    "note": "OAuth one-time code exchange (any provider) — public, PKCE-verified"
+  },
+  {
+    "path": "/user/oauth/{provider}/callback/",
+    "method": "GET",
+    "tag": "oauth",
+    "exposure": "public",
+    "in_openapi": true,
+    "traefik_router": "public",
+    "note": "OAuth provider callback — public redirect target; unknown provider 404"
+  },
+  {
+    "path": "/user/oauth/{provider}/callback/",
+    "method": "POST",
+    "tag": "oauth",
+    "exposure": "public",
+    "in_openapi": true,
+    "traefik_router": "public",
+    "note": "OAuth provider callback (response_mode=form_post) — public, cross-site POST; state looked up server-side"
+  },
+  {
+    "path": "/user/oauth/{provider}/login-url/",
+    "method": "GET",
+    "tag": "oauth",
+    "exposure": "public",
+    "in_openapi": true,
+    "traefik_router": "public",
+    "note": "Build an OAuth2 authorization URL for a configured provider — public"
   },
   {
     "path": "/user/health/",

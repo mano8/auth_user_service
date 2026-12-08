@@ -226,19 +226,19 @@ class UserController:
 
     @staticmethod
     def get_user_by_oauth_identity(
-        *, session: Session, provider: AuthProviderType, oauth_user_id: str
+        *, session: Session, provider: str, oauth_user_id: str
     ) -> Optional[User]:
         """
         Retrieve a user by their external identity ``(provider, oauth_user_id)``.
 
         This is the only lookup an external login may use to enter an existing
         account: the IdP's stable subject identifies the account, never the
-        email address it currently asserts. ``oauth_user_id`` is unique, so the
-        existing unique index serves the query.
+        email address it currently asserts. ``(provider, oauth_user_id)`` is
+        unique (C4), so that index serves the query.
 
         Args:
             session (Session): The database session to use for the query.
-            provider (AuthProviderType): The provider that issued the subject.
+            provider (str): The provider id that issued the subject.
             oauth_user_id (str): The provider's stable subject (``sub``).
 
         Returns:

@@ -8,8 +8,12 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from sqlalchemy import BigInteger, String
 from sqlmodel import Column, Field, ForeignKey, Relationship, SQLModel, Uuid
-from auth_sdk_m8.schemas.base import AuthProviderType
+from auth_sdk_m8.schemas.base import ProviderId
 from auth_sdk_m8.models.shared import TimestampMixin
+from auth_user_service.db_models.provider import (
+    PROVIDER_ID_MAX_LENGTH,
+    ProviderIdType,
+)
 from auth_user_service.core.db_utils import (
     get_table_args,
     prefixed_fk,
@@ -26,12 +30,14 @@ if TYPE_CHECKING:
 class ClientSessionBase(TimestampMixin, SQLModel):
     """
     Shared fields for session schemas, now including both
-    internal (JWT) and external (Google) token tracking.
+    internal (JWT) and external (OAuth provider) token tracking.
     """
 
-    provider: AuthProviderType = Field(
+    provider: ProviderId = Field(
+        max_length=PROVIDER_ID_MAX_LENGTH,
+        sa_type=ProviderIdType,
         sa_column_kwargs={"nullable": False},
-        description="Login provider for this session",
+        description="Login provider id for this session (an open set)",
     )
     jwt_jti: str = Field(
         sa_column_kwargs={"nullable": False},
@@ -208,7 +214,7 @@ class ClientSessionPublic(TimestampMixin, SQLModel):
     """
 
     id: uuid.UUID = Field(description="ClientSession ID")
-    provider: AuthProviderType = Field(description="Login provider for this session")
+    provider: ProviderId = Field(description="Login provider id for this session")
     jwt_jti: str = Field(description="Internal JWT unique identifier (JTI)")
     jwt_expires_at: datetime = Field(description="Internal JWT expiration (UTC)")
     refresh_expires_at: datetime = Field(

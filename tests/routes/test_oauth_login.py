@@ -4,6 +4,9 @@ import base64
 import hashlib
 import json
 import uuid as _uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,15 +14,19 @@ from fastapi import HTTPException, Response
 
 from auth_user_service.core.config import settings
 from auth_user_service.routes import login as login_routes
-from auth_user_service.routes.oauth_login import (
+from auth_user_service.routes.oauth import OAuthLogin, _build_auth_code_payload
+from auth_user_service.routes.oauth import (
     _AUTH_CODE_PAYLOAD_MAX,
     ExchangeRequest,
     _build_cors_origin_regex,
-    _uri_prefix_match_any,
     _verify_pkce,
     exchange_auth_code,
-    get_google_login_url,
 )
+from auth_user_service.routes.oauth_redirect import (
+    uri_prefix_match_any as _uri_prefix_match_any,
+)
+from auth_user_service.routes.oauth_login import get_google_login_url
+from tests.utils.oauth import empty_registry, google_registry
 
 
 @pytest.fixture
@@ -44,6 +51,27 @@ _VALID_CHALLENGE = _compute_challenge(_VALID_VERIFIER)
 _VALID_REDIRECT = "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef/callback.html"
 # code_challenge accepted by the login-url endpoint (A-Z 43 chars)
 _VALID_CODE_CHALLENGE = "A" * 43
+
+
+@contextmanager
+def _login_builder(url: str, state: str, verifier: str) -> Iterator[None]:
+    """Fix the state, the issuer's PKCE verifier and Google's URL (C4)."""
+    with (
+        patch(
+            "auth_user_service.routes.oauth.AuthController.create_state",
+            return_value=state,
+        ),
+        patch(
+            "auth_user_service.routes.oauth.AuthController.generate_code_verifier",
+            return_value=verifier,
+        ),
+        patch(
+            "auth_user_service.services.oauth_providers.google."
+            "GoogleOAuthAdapter.login_url",
+            return_value=url,
+        ),
+    ):
+        yield
 
 
 def _login_settings(**overrides):
@@ -188,9 +216,9 @@ class TestUriPrefixMatchAny:
 class TestGetGoogleLoginUrl:
     @pytest.mark.anyio
     async def test_missing_redirect_target_raises_400(self):
-        with patch("auth_user_service.routes.oauth_login.settings", _login_settings()):
+        with patch("auth_user_service.routes.oauth.settings", _login_settings()):
             with pytest.raises(HTTPException) as exc:
-                await get_google_login_url()
+                await get_google_login_url(registry=google_registry())
         assert exc.value.status_code == 400
         assert "redirect_target" in exc.value.detail
 
@@ -199,9 +227,10 @@ class TestGetGoogleLoginUrl:
         long_target = (
             "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef/" + "x" * 2050
         )
-        with patch("auth_user_service.routes.oauth_login.settings", _login_settings()):
+        with patch("auth_user_service.routes.oauth.settings", _login_settings()):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target=long_target,
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -210,17 +239,20 @@ class TestGetGoogleLoginUrl:
 
     @pytest.mark.anyio
     async def test_missing_code_challenge_raises_400(self):
-        with patch("auth_user_service.routes.oauth_login.settings", _login_settings()):
+        with patch("auth_user_service.routes.oauth.settings", _login_settings()):
             with pytest.raises(HTTPException) as exc:
-                await get_google_login_url(redirect_target=_VALID_REDIRECT)
+                await get_google_login_url(
+                    registry=google_registry(), redirect_target=_VALID_REDIRECT
+                )
         assert exc.value.status_code == 400
         assert "code_challenge" in exc.value.detail
 
     @pytest.mark.anyio
     async def test_invalid_code_challenge_format_raises_400(self):
-        with patch("auth_user_service.routes.oauth_login.settings", _login_settings()):
+        with patch("auth_user_service.routes.oauth.settings", _login_settings()):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target=_VALID_REDIRECT,
                     code_challenge="!!invalid!!",
                 )
@@ -232,14 +264,15 @@ class TestGetGoogleLoginUrl:
         """No GOOGLE_OAUTH_REDIRECT_URI → 503; no redirect_uri-less URL is built (S1)."""
         s = _login_settings(GOOGLE_OAUTH_REDIRECT_URI="")
         with (
-            patch("auth_user_service.routes.oauth_login.settings", s),
-            patch("auth_user_service.routes.oauth_login.get_redis_client") as redis,
+            patch("auth_user_service.routes.oauth.settings", s),
+            patch("auth_user_service.routes.oauth.get_redis_client") as redis,
             patch(
-                "auth_user_service.routes.oauth_login.AuthController.get_google_login_url"
+                "auth_user_service.routes.oauth.AuthController.create_state"
             ) as build_url,
         ):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=empty_registry(),
                     redirect_target=_VALID_REDIRECT,
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -249,9 +282,10 @@ class TestGetGoogleLoginUrl:
 
     @pytest.mark.anyio
     async def test_http_redirect_rejected_by_default(self):
-        with patch("auth_user_service.routes.oauth_login.settings", _login_settings()):
+        with patch("auth_user_service.routes.oauth.settings", _login_settings()):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target="http://evil.com/callback",
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -260,9 +294,10 @@ class TestGetGoogleLoginUrl:
 
     @pytest.mark.anyio
     async def test_https_redirect_rejected_by_default(self):
-        with patch("auth_user_service.routes.oauth_login.settings", _login_settings()):
+        with patch("auth_user_service.routes.oauth.settings", _login_settings()):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target="https://evil.com/callback",
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -272,9 +307,10 @@ class TestGetGoogleLoginUrl:
     @pytest.mark.anyio
     async def test_https_redirect_requires_prefix_allowlist(self):
         s = _login_settings(OAUTH_ALLOWED_REDIRECT_SCHEMES=["https://"])
-        with patch("auth_user_service.routes.oauth_login.settings", s):
+        with patch("auth_user_service.routes.oauth.settings", s):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target="https://localhost:4430/en/auth/callback",
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -288,17 +324,15 @@ class TestGetGoogleLoginUrl:
             OAUTH_ALLOWED_REDIRECT_PREFIXES=["https://localhost:4430/en/auth/callback"],
         )
         with (
-            patch("auth_user_service.routes.oauth_login.settings", s),
+            patch("auth_user_service.routes.oauth.settings", s),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
-            patch(
-                "auth_user_service.routes.oauth_login.AuthController.get_google_login_url",
-                return_value=("https://accounts.google.com/auth", "state-web", "v-web"),
-            ),
+            _login_builder("https://accounts.google.com/auth", "state-web", "v-web"),
         ):
             result = await get_google_login_url(
+                registry=google_registry(),
                 redirect_target="https://localhost:4430/en/auth/callback",
                 code_challenge=_VALID_CODE_CHALLENGE,
             )
@@ -310,9 +344,10 @@ class TestGetGoogleLoginUrl:
             OAUTH_ALLOWED_REDIRECT_SCHEMES=["http://"],
             OAUTH_ALLOWED_REDIRECT_PREFIXES=["http://evil.com/callback"],
         )
-        with patch("auth_user_service.routes.oauth_login.settings", s):
+        with patch("auth_user_service.routes.oauth.settings", s):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target="http://evil.com/callback",
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -326,9 +361,10 @@ class TestGetGoogleLoginUrl:
             OAUTH_ALLOWED_REDIRECT_SCHEMES=["http://"],
             OAUTH_ALLOWED_REDIRECT_PREFIXES=["http://localhost:4321/en/auth/callback"],
         )
-        with patch("auth_user_service.routes.oauth_login.settings", s):
+        with patch("auth_user_service.routes.oauth.settings", s):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target="http://localhost:4321/en/auth/callback",
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -343,21 +379,15 @@ class TestGetGoogleLoginUrl:
             OAUTH_ALLOWED_REDIRECT_PREFIXES=["http://localhost:4321/en/auth/callback"],
         )
         with (
-            patch("auth_user_service.routes.oauth_login.settings", s),
+            patch("auth_user_service.routes.oauth.settings", s),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
-            patch(
-                "auth_user_service.routes.oauth_login.AuthController.get_google_login_url",
-                return_value=(
-                    "https://accounts.google.com/auth",
-                    "state-http",
-                    "v-http",
-                ),
-            ),
+            _login_builder("https://accounts.google.com/auth", "state-http", "v-http"),
         ):
             result = await get_google_login_url(
+                registry=google_registry(),
                 redirect_target="http://localhost:4321/en/auth/callback",
                 code_challenge=_VALID_CODE_CHALLENGE,
             )
@@ -365,9 +395,10 @@ class TestGetGoogleLoginUrl:
 
     @pytest.mark.anyio
     async def test_disallowed_scheme_raises_400(self):
-        with patch("auth_user_service.routes.oauth_login.settings", _login_settings()):
+        with patch("auth_user_service.routes.oauth.settings", _login_settings()):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target="myapp://host/callback",
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -376,9 +407,10 @@ class TestGetGoogleLoginUrl:
 
     @pytest.mark.anyio
     async def test_empty_netloc_raises_400(self):
-        with patch("auth_user_service.routes.oauth_login.settings", _login_settings()):
+        with patch("auth_user_service.routes.oauth.settings", _login_settings()):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target="chrome-extension://",
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -392,9 +424,10 @@ class TestGetGoogleLoginUrl:
                 "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz/"
             ]
         )
-        with patch("auth_user_service.routes.oauth_login.settings", s):
+        with patch("auth_user_service.routes.oauth.settings", s):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target=_VALID_REDIRECT,
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -404,14 +437,15 @@ class TestGetGoogleLoginUrl:
     @pytest.mark.anyio
     async def test_redis_unavailable_raises_503(self):
         with (
-            patch("auth_user_service.routes.oauth_login.settings", _login_settings()),
+            patch("auth_user_service.routes.oauth.settings", _login_settings()),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=None,
             ),
         ):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target=_VALID_REDIRECT,
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -422,18 +456,16 @@ class TestGetGoogleLoginUrl:
         """Huge verifier makes the session payload exceed 4096 bytes."""
         huge_verifier = "v" * 4000
         with (
-            patch("auth_user_service.routes.oauth_login.settings", _login_settings()),
+            patch("auth_user_service.routes.oauth.settings", _login_settings()),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
-            patch(
-                "auth_user_service.routes.oauth_login.AuthController.get_google_login_url",
-                return_value=("https://auth.url", "state-1", huge_verifier),
-            ),
+            _login_builder("https://auth.url", "state-1", huge_verifier),
         ):
             with pytest.raises(HTTPException) as exc:
                 await get_google_login_url(
+                    registry=google_registry(),
                     redirect_target=_VALID_REDIRECT,
                     code_challenge=_VALID_CODE_CHALLENGE,
                 )
@@ -444,21 +476,19 @@ class TestGetGoogleLoginUrl:
     async def test_success_returns_google_url(self):
         mock_redis = MagicMock()
         with (
-            patch("auth_user_service.routes.oauth_login.settings", _login_settings()),
+            patch("auth_user_service.routes.oauth.settings", _login_settings()),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=mock_redis,
             ),
-            patch(
-                "auth_user_service.routes.oauth_login.AuthController.get_google_login_url",
-                return_value=(
-                    "https://accounts.google.com/o/oauth2/v2/auth?foo=bar",
-                    "state-1",
-                    "verifier-1",
-                ),
+            _login_builder(
+                "https://accounts.google.com/o/oauth2/v2/auth?foo=bar",
+                "state-1",
+                "verifier-1",
             ),
         ):
             result = await get_google_login_url(
+                registry=google_registry(),
                 redirect_target=_VALID_REDIRECT,
                 code_challenge=_VALID_CODE_CHALLENGE,
             )
@@ -474,17 +504,15 @@ class TestGetGoogleLoginUrl:
             ]
         )
         with (
-            patch("auth_user_service.routes.oauth_login.settings", s),
+            patch("auth_user_service.routes.oauth.settings", s),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
-            patch(
-                "auth_user_service.routes.oauth_login.AuthController.get_google_login_url",
-                return_value=("https://accounts.google.com/auth", "state-2", "v2"),
-            ),
+            _login_builder("https://accounts.google.com/auth", "state-2", "v2"),
         ):
             result = await get_google_login_url(
+                registry=google_registry(),
                 redirect_target=_VALID_REDIRECT,
                 code_challenge=_VALID_CODE_CHALLENGE,
             )
@@ -507,15 +535,15 @@ class TestExchangeAuthCode:
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
             patch(
-                "auth_user_service.routes.oauth_login.settings",
+                "auth_user_service.routes.oauth.settings",
                 _exchange_settings(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=None,
             ),
             patch(
-                "auth_user_service.routes.oauth_login._get_metrics",
+                "auth_user_service.routes.oauth._get_metrics",
                 return_value=mock_metrics,
             ),
         ):
@@ -531,15 +559,15 @@ class TestExchangeAuthCode:
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
             patch(
-                "auth_user_service.routes.oauth_login.settings",
+                "auth_user_service.routes.oauth.settings",
                 _exchange_settings(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(allowed=False),
             ),
         ):
@@ -552,15 +580,15 @@ class TestExchangeAuthCode:
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier="short")
         with (
             patch(
-                "auth_user_service.routes.oauth_login.settings",
+                "auth_user_service.routes.oauth.settings",
                 _exchange_settings(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
         ):
@@ -575,19 +603,19 @@ class TestExchangeAuthCode:
         body = ExchangeRequest(code="not-a-uuid", code_verifier=_VALID_VERIFIER)
         with (
             patch(
-                "auth_user_service.routes.oauth_login.settings",
+                "auth_user_service.routes.oauth.settings",
                 _exchange_settings(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login._get_metrics",
+                "auth_user_service.routes.oauth._get_metrics",
                 return_value=mock_metrics,
             ),
         ):
@@ -606,13 +634,13 @@ class TestExchangeAuthCode:
         s = _exchange_settings(CORS_ALLOWED_ORIGIN_SCHEMES=["chrome-extension://"])
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
-            patch("auth_user_service.routes.oauth_login.settings", s),
+            patch("auth_user_service.routes.oauth.settings", s),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
         ):
@@ -632,17 +660,17 @@ class TestExchangeAuthCode:
         s = _exchange_settings(CORS_ALLOWED_ORIGIN_SCHEMES=["unsupported://"])
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
-            patch("auth_user_service.routes.oauth_login.settings", s),
+            patch("auth_user_service.routes.oauth.settings", s),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.AuthCodeStore",
+                "auth_user_service.routes.oauth.AuthCodeStore",
                 return_value=mock_auth_code,
             ),
         ):
@@ -663,17 +691,17 @@ class TestExchangeAuthCode:
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         valid_origin = "chrome-extension://" + "a" * 32
         with (
-            patch("auth_user_service.routes.oauth_login.settings", s),
+            patch("auth_user_service.routes.oauth.settings", s),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.AuthCodeStore",
+                "auth_user_service.routes.oauth.AuthCodeStore",
                 return_value=mock_auth_code,
             ),
         ):
@@ -693,17 +721,17 @@ class TestExchangeAuthCode:
         s = _exchange_settings(CORS_ALLOWED_ORIGIN_SCHEMES=["chrome-extension://"])
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
-            patch("auth_user_service.routes.oauth_login.settings", s),
+            patch("auth_user_service.routes.oauth.settings", s),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.AuthCodeStore",
+                "auth_user_service.routes.oauth.AuthCodeStore",
                 return_value=mock_auth_code,
             ),
         ):
@@ -720,23 +748,23 @@ class TestExchangeAuthCode:
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
             patch(
-                "auth_user_service.routes.oauth_login.settings",
+                "auth_user_service.routes.oauth.settings",
                 _exchange_settings(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.AuthCodeStore",
+                "auth_user_service.routes.oauth.AuthCodeStore",
                 return_value=mock_auth_code,
             ),
             patch(
-                "auth_user_service.routes.oauth_login._get_metrics",
+                "auth_user_service.routes.oauth._get_metrics",
                 return_value=mock_metrics,
             ),
         ):
@@ -755,23 +783,23 @@ class TestExchangeAuthCode:
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
             patch(
-                "auth_user_service.routes.oauth_login.settings",
+                "auth_user_service.routes.oauth.settings",
                 _exchange_settings(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.AuthCodeStore",
+                "auth_user_service.routes.oauth.AuthCodeStore",
                 return_value=mock_auth_code,
             ),
             patch(
-                "auth_user_service.routes.oauth_login._get_metrics",
+                "auth_user_service.routes.oauth._get_metrics",
                 return_value=mock_metrics,
             ),
         ):
@@ -792,23 +820,23 @@ class TestExchangeAuthCode:
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
             patch(
-                "auth_user_service.routes.oauth_login.settings",
+                "auth_user_service.routes.oauth.settings",
                 _exchange_settings(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.AuthCodeStore",
+                "auth_user_service.routes.oauth.AuthCodeStore",
                 return_value=mock_auth_code,
             ),
             patch(
-                "auth_user_service.routes.oauth_login._get_metrics",
+                "auth_user_service.routes.oauth._get_metrics",
                 return_value=mock_metrics,
             ),
         ):
@@ -828,23 +856,23 @@ class TestExchangeAuthCode:
         body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
         with (
             patch(
-                "auth_user_service.routes.oauth_login.settings",
+                "auth_user_service.routes.oauth.settings",
                 _exchange_settings(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.AuthCodeStore",
+                "auth_user_service.routes.oauth.AuthCodeStore",
                 return_value=mock_auth_code,
             ),
             patch(
-                "auth_user_service.routes.oauth_login._get_metrics",
+                "auth_user_service.routes.oauth._get_metrics",
                 return_value=mock_metrics,
             ),
         ):
@@ -867,19 +895,19 @@ class TestExchangeAuthCode:
         )
         with (
             patch(
-                "auth_user_service.routes.oauth_login.settings",
+                "auth_user_service.routes.oauth.settings",
                 _exchange_settings(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.get_redis_client",
+                "auth_user_service.routes.oauth.get_redis_client",
                 return_value=MagicMock(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+                "auth_user_service.routes.oauth.ExchangeRateLimiter",
                 return_value=_mock_rate_limiter(),
             ),
             patch(
-                "auth_user_service.routes.oauth_login.AuthCodeStore",
+                "auth_user_service.routes.oauth.AuthCodeStore",
                 return_value=mock_auth_code,
             ),
         ):
@@ -904,17 +932,17 @@ async def _exchange_with(raw_payload: str, response: Response) -> dict:
     mock_auth_code.pop.return_value = raw_payload
     body = ExchangeRequest(code=str(_uuid.uuid4()), code_verifier=_VALID_VERIFIER)
     with (
-        patch("auth_user_service.routes.oauth_login.settings", _exchange_settings()),
+        patch("auth_user_service.routes.oauth.settings", _exchange_settings()),
         patch(
-            "auth_user_service.routes.oauth_login.get_redis_client",
+            "auth_user_service.routes.oauth.get_redis_client",
             return_value=MagicMock(),
         ),
         patch(
-            "auth_user_service.routes.oauth_login.ExchangeRateLimiter",
+            "auth_user_service.routes.oauth.ExchangeRateLimiter",
             return_value=_mock_rate_limiter(),
         ),
         patch(
-            "auth_user_service.routes.oauth_login.AuthCodeStore",
+            "auth_user_service.routes.oauth.AuthCodeStore",
             return_value=mock_auth_code,
         ),
     ):
@@ -928,6 +956,56 @@ def _cookies(response: Response) -> dict[str, str]:
         for name, value in response.raw_headers
         if name == b"set-cookie"
     }
+
+
+class TestExchangeUserContract:
+    """S1FA (N131): the exchange body's ``user`` is what the client accepts."""
+
+    @staticmethod
+    def _google_payload(*, full_name: object, avatar: object) -> str:
+        _, payload = _build_auth_code_payload(
+            OAuthLogin(
+                access_token="tok-123",
+                refresh_token="refresh-123",
+                jti="jti-1",
+                full_name=full_name,  # type: ignore[arg-type]
+                email="Fresh@Example.com",
+                avatar=avatar,  # type: ignore[arg-type]
+            ),
+            access_delta=timedelta(hours=1),
+            code_challenge=_VALID_CHALLENGE,
+        )
+        return payload
+
+    @staticmethod
+    def _assert_client_acceptable(user: dict) -> None:
+        for value in user.values():
+            assert value is None or (isinstance(value, str) and value)
+        avatar = user["avatar"]
+        assert avatar is None or avatar.startswith(("https://", "http://"))
+
+    @pytest.mark.anyio
+    async def test_a_fresh_google_account_has_a_null_avatar(self) -> None:
+        body = await _exchange_with(
+            self._google_payload(full_name=None, avatar=None), Response()
+        )
+        assert body["user"]["avatar"] is None
+        assert body["user"]["name"] is None
+        assert body["user"]["email"] == "fresh@example.com"
+        self._assert_client_acceptable(body["user"])
+
+    @pytest.mark.anyio
+    async def test_an_account_with_values_keeps_them(self) -> None:
+        avatar = "https://lh3.googleusercontent.com/a/abc=s96-c"
+        body = await _exchange_with(
+            self._google_payload(full_name="Ada", avatar=avatar), Response()
+        )
+        assert body["user"] == {
+            "name": "Ada",
+            "email": "fresh@example.com",
+            "avatar": avatar,
+        }
+        self._assert_client_acceptable(body["user"])
 
 
 class TestExchangeSetsGoogleCookies:

@@ -7,6 +7,7 @@ from auth_user_service.routes import (
     health,
     jwks,
     login,
+    oauth,
     oauth_login,
     private,
     profile,
@@ -23,6 +24,7 @@ api_router.include_router(api_keys.router)
 api_router.include_router(api_keys.admin_router)
 api_router.include_router(users.router)
 api_router.include_router(login.router)
+api_router.include_router(oauth.router)
 api_router.include_router(oauth_login.router)
 api_router.include_router(google_auth.router)
 api_router.include_router(sessions.router)

@@ -90,24 +90,80 @@ class ConsumerCredentialConfig(BaseModel):
         return tuple(item.get_secret_value() for item in self.secret)
 
 
-def _check_google_redirect_uri_shape(uri: str, environment: str) -> None:
-    """Refuse a Google callback URI Google Console would not register (S1, S1A).
+def _check_oauth_redirect_uri_shape(setting: str, uri: str, environment: str) -> None:
+    """Refuse a provider callback URI a provider console would not register.
 
     It must be an absolute ``http(s)`` URL with a host and no fragment, and
-    ``https`` outside ``ENVIRONMENT=local``: Google sends the authorization
-    code to it.
+    ``https`` outside ``ENVIRONMENT=local``: the provider sends the
+    authorization code to it (S1, S1A; every provider, C4). *setting* is the
+    setting's name, used in the message; the value is never echoed.
     """
     parsed = urlsplit(uri)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(
-            "GOOGLE_OAUTH_REDIRECT_URI must be an absolute http(s) URL including a host"
-        )
+        raise ValueError(f"{setting} must be an absolute http(s) URL including a host")
     if parsed.fragment:
-        raise ValueError("GOOGLE_OAUTH_REDIRECT_URI must not contain a fragment")
+        raise ValueError(f"{setting} must not contain a fragment")
     if parsed.scheme != "https" and environment != "local":
+        raise ValueError(f"{setting} must use https unless ENVIRONMENT=local")
+
+
+def _check_google_redirect_uri_shape(uri: str, environment: str) -> None:
+    """Google's :func:`_check_oauth_redirect_uri_shape` (the pre-C4 name)."""
+    _check_oauth_redirect_uri_shape("GOOGLE_OAUTH_REDIRECT_URI", uri, environment)
+
+
+def check_oauth_provider_settings(
+    *,
+    prefix: str,
+    label: str,
+    client_id: object,
+    client_secret: object,
+    redirect_uri: str,
+    environment: str,
+    callback_example: str,
+) -> bool:
+    """Validate one provider's ``<PREFIX>_*`` settings; return whether it is enabled.
+
+    The rule every provider follows (C4, item 6): ``<PREFIX>_CLIENT_ID`` and
+    ``<PREFIX>_CLIENT_SECRET`` are set together or not at all; once set, the
+    fixed ``<PREFIX>_OAUTH_REDIRECT_URI`` is mandatory (a callback URI is never
+    derived from the request host) and has the shape
+    :func:`_check_oauth_redirect_uri_shape` requires. A half-set provider fails
+    startup. Messages name settings, never a credential value.
+
+    Args:
+        prefix: The settings prefix, e.g. ``"GOOGLE"``.
+        label: The provider's display name, e.g. ``"Google"``.
+        client_id: The client id setting, ``None`` when unset.
+        client_secret: The client secret setting, ``None`` when unset.
+        redirect_uri: The callback URI setting, ``""`` when unset.
+        environment: ``ENVIRONMENT``.
+        callback_example: An example callback URI for the error message.
+
+    Returns:
+        ``True`` when the provider is fully configured, ``False`` when unset.
+
+    Raises:
+        ValueError: The provider is half-configured or its URI is malformed.
+    """
+    if client_id is None and client_secret is None:
+        return False
+    if client_id is None or client_secret is None:
         raise ValueError(
-            "GOOGLE_OAUTH_REDIRECT_URI must use https unless ENVIRONMENT=local"
+            f"{prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET must be set together: "
+            f"set both to enable {label} sign-in, or neither to disable it."
         )
+    if not redirect_uri:
+        raise ValueError(
+            f"{prefix}_OAUTH_REDIRECT_URI is required when {prefix}_CLIENT_ID or "
+            f"{prefix}_CLIENT_SECRET is set: the {label} callback URI is never "
+            "derived from the request host. Set it to the exact callback "
+            f"registered in {label} Console, e.g. {callback_example}"
+        )
+    _check_oauth_redirect_uri_shape(
+        f"{prefix}_OAUTH_REDIRECT_URI", redirect_uri, environment
+    )
+    return True
 
 
 class Settings(ObservabilitySettingsMixin, CommonSettings):
@@ -364,23 +420,18 @@ class Settings(ObservabilitySettingsMixin, CommonSettings):
         only meaningful together, so one without the other is refused too. The
         message names the setting, never a credential value.
         """
-        if self.GOOGLE_CLIENT_ID is None and self.GOOGLE_CLIENT_SECRET is None:
-            return self
-        if self.GOOGLE_CLIENT_ID is None or self.GOOGLE_CLIENT_SECRET is None:
-            raise ValueError(
-                "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set together: "
-                "set both to enable Google sign-in, or neither to disable it."
-            )
-        uri = self.GOOGLE_OAUTH_REDIRECT_URI
-        if not uri:
-            raise ValueError(
-                "GOOGLE_OAUTH_REDIRECT_URI is required when GOOGLE_CLIENT_ID or "
-                "GOOGLE_CLIENT_SECRET is set: the Google callback URI is never "
-                "derived from the request host. Set it to the exact callback "
-                "registered in Google Console, e.g. "
-                "https://auth.example.com/api/v1/google-auth/oauth-callback/"
-            )
-        _check_google_redirect_uri_shape(uri, self.ENVIRONMENT)
+        check_oauth_provider_settings(
+            prefix="GOOGLE",
+            label="Google",
+            client_id=self.GOOGLE_CLIENT_ID,
+            client_secret=self.GOOGLE_CLIENT_SECRET,
+            redirect_uri=self.GOOGLE_OAUTH_REDIRECT_URI,
+            environment=self.ENVIRONMENT,
+            callback_example=(
+                "https://auth.example.com/api/v1/oauth/google/callback/ (or the "
+                "deprecated https://auth.example.com/api/v1/google-auth/oauth-callback/)"
+            ),
+        )
         return self
 
     # API key rate limiting defaults (0 = disabled for that period)

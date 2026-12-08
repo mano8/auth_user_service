@@ -57,6 +57,15 @@ pytestmark = pytest.mark.database_integration
 _CHECK_NAME = "ck_user_superuser_role_consistency"
 
 
+_PROVIDER_UNIQUE = "uq_user_provider_oauth_user_id"
+
+
+def _unique_names(engine: sa.Engine) -> set[str]:
+    return {
+        str(c["name"]) for c in sa.inspect(engine).get_unique_constraints("auth_user")
+    }
+
+
 def _ordered_revisions(spec: EngineSpec) -> list[str]:
     """Every revision of this dialect's certified chain, oldest first."""
     script = ScriptDirectory.from_config(build_alembic_config(spec))
@@ -332,8 +341,13 @@ def test_downgrade_to_baseline_then_upgrade_round_trip(
     """
     command.upgrade(alembic_config, "head")
 
-    # Every chain ends in the session-family revision (S1D); it drops only its
-    # own column.
+    # Every chain ends in the per-provider binding revision (C4); it restores
+    # the provider enum and the single-column subject unique.
+    assert _PROVIDER_UNIQUE in _unique_names(empty_database)
+    command.downgrade(alembic_config, "-1")
+    assert _PROVIDER_UNIQUE not in _unique_names(empty_database)
+
+    # Then the session-family revision (S1D); it drops only its own column.
     assert "session_family" in column_names(empty_database, ClientSession.__tablename__)
     command.downgrade(alembic_config, "-1")
     assert "session_family" not in column_names(
@@ -394,3 +408,102 @@ def test_downgrade_to_baseline_then_upgrade_round_trip(
             )
         ).scalar_one()
     assert seeded == 0
+
+
+# ── C4: provider column opened, identities bound per provider ────────────────
+
+
+def _insert_user(
+    engine: sa.Engine, *, provider: str, email: str, subject: str | None
+) -> None:
+    """Raw-insert a consistent USER row with *provider* as stored."""
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "INSERT INTO auth_user (created_at, updated_at, provider, email, "
+                "oauth_user_id, is_active, email_verified, is_superuser, role, "
+                "auth_generation, id) VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, "
+                ":provider, :email, :subject, true, true, false, 'USER', 1, :id)"
+            ),
+            {
+                "provider": provider,
+                "email": email,
+                "subject": subject,
+                "id": uuid.uuid4().hex,
+            },
+        )
+
+
+def _providers(engine: sa.Engine) -> dict[str, str]:
+    with engine.connect() as conn:
+        rows = conn.execute(sa.text("SELECT email, provider FROM auth_user")).all()
+    return {str(email): str(provider) for email, provider in rows}
+
+
+def test_provider_binding_revision_up_and_down_keeps_existing_rows(
+    empty_database: sa.Engine, alembic_config: Config
+) -> None:
+    """PASSWORD and GOOGLE rows survive the C4 revision in both directions.
+
+    Up: the column takes any id, the stored values are unchanged, the ORM reads
+    them lower-case, and one subject binds once **per provider**. Down: refused
+    while a row holds another provider or a subject is shared; once those rows
+    are gone, the enum and the single-column unique come back.
+    """
+    command.upgrade(alembic_config, "head")
+    command.downgrade(alembic_config, "-1")
+    pw, google = f"pw_{uuid.uuid4().hex[:8]}@x.io", f"g_{uuid.uuid4().hex[:8]}@x.io"
+    _insert_user(empty_database, provider="PASSWORD", email=pw, subject=None)
+    _insert_user(empty_database, provider="GOOGLE", email=google, subject="sub-1")
+
+    command.upgrade(alembic_config, "head")
+    assert _providers(empty_database) == {pw: "PASSWORD", google: "GOOGLE"}
+    columns = {
+        c["name"]: c for c in sa.inspect(empty_database).get_columns("auth_user")
+    }
+    assert isinstance(columns["provider"]["type"], sa.String)
+    assert _PROVIDER_UNIQUE in _unique_names(empty_database)
+    with sa.orm.Session(empty_database) as session:
+        found = session.execute(
+            sa.select(User).where(User.email == google)
+        ).scalar_one()
+        assert found.provider == "google"
+
+    github = f"gh_{uuid.uuid4().hex[:8]}@x.io"
+    _insert_user(empty_database, provider="GITHUB", email=github, subject="sub-1")
+    with pytest.raises(sa.exc.IntegrityError):
+        _insert_user(
+            empty_database,
+            provider="GITHUB",
+            email=f"dup_{uuid.uuid4().hex[:8]}@x.io",
+            subject="sub-1",
+        )
+
+    with pytest.raises(RuntimeError, match="provider other than PASSWORD or GOOGLE"):
+        command.downgrade(alembic_config, "-1")
+    assert _PROVIDER_UNIQUE in _unique_names(empty_database)
+
+    with empty_database.begin() as conn:
+        conn.execute(
+            sa.text(
+                "UPDATE auth_user SET provider = 'PASSWORD', oauth_user_id = "
+                "'sub-1' WHERE email = :e"
+            ),
+            {"e": github},
+        )
+    with pytest.raises(RuntimeError, match="more than one provider"):
+        command.downgrade(alembic_config, "-1")
+
+    with empty_database.begin() as conn:
+        conn.execute(sa.text("DELETE FROM auth_user WHERE email = :e"), {"e": github})
+    command.downgrade(alembic_config, "-1")
+    assert _providers(empty_database) == {pw: "PASSWORD", google: "GOOGLE"}
+    assert _PROVIDER_UNIQUE not in _unique_names(empty_database)
+    with pytest.raises(sa.exc.DBAPIError):
+        _insert_user(
+            empty_database,
+            provider="GITHUB",
+            email=f"late_{uuid.uuid4().hex[:8]}@x.io",
+            subject=None,
+        )
+    command.upgrade(alembic_config, "head")

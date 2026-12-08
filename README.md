@@ -130,9 +130,13 @@ All routes are prefixed with `API_PREFIX` (default `/user`).
 | login | POST | `/login/refresh-token/` | — | Refresh access token from HttpOnly cookie |
 | login | POST | `/login/logout/` | JWT | End the caller's session family, clear its own cookie ([Logout](#logout)) |
 | login | POST | `/login/test-token/` | JWT | Validate access token, return current user |
-| google-api | GET | `/google-api/login-url/` | — | Return Google OAuth2 authorization URL (native-app PKCE flow) |
-| google-api | POST | `/google-api/exchange/` | — | One-time auth code exchange for tokens (PKCE verified, GETDEL atomic); sets the `access_token` and `refresh_token` cookies |
-| google-auth | GET | `/google-auth/oauth-callback/` | — | Google OAuth2 PKCE callback — exchange code, create/update user; sets no cookie |
+| oauth | GET | `/oauth/{provider}/login-url/` | — | Return a configured provider's OAuth2 authorization URL (native-app PKCE flow); an unconfigured provider is `404` |
+| oauth | GET | `/oauth/{provider}/callback/` | — | Provider callback — exchange the code, create or enter the bound account; sets no cookie |
+| oauth | POST | `/oauth/{provider}/callback/` | — | The same callback as a cross-site form `POST` (`response_mode=form_post`, e.g. Apple); answers `303` |
+| oauth | POST | `/oauth/exchange/` | — | One-time auth code exchange for any provider (PKCE verified, GETDEL atomic); sets the `refresh_token` cookie |
+| google-api | GET | `/google-api/login-url/` | — | **Deprecated** alias of `/oauth/google/login-url/` |
+| google-api | POST | `/google-api/exchange/` | — | **Deprecated** alias of `/oauth/exchange/` |
+| google-auth | GET | `/google-auth/oauth-callback/` | — | **Deprecated** alias of `/oauth/google/callback/` |
 | profile | GET | `/profile/get/me/` | JWT | Read own profile |
 | profile | PATCH | `/profile/update/me/` | JWT | Update own profile (`email`, `full_name`, `avatar` only — explicit allowlist). An email change needs `current_password`; each attempt is throttled per account and per client IP (`429`) before the password is checked |
 | profile | PATCH | `/profile/me/password/` | JWT | Change own password (PASSWORD accounts only; revokes every session, the caller's included — see [Password change](#password-change) for what that means per token mode). Each attempt is throttled per account and per client IP (`429`) before `current_password` is checked |
@@ -354,7 +358,7 @@ auth_user_service:
 
 # With this:
 auth_user_service:
-  image: tepochtli/fa-auth-m8:2.4.0   # pin to a specific release for production
+  image: tepochtli/fa-auth-m8:2.5.0   # pin to a specific release for production
 ```
 
 All env files, volumes, labels, and `depends_on` entries remain unchanged —
@@ -885,15 +889,45 @@ paths, production checklist, and incident response playbooks).
 For the complete cross-layer table including fastapi-m8 consumer defaults, see the
 [auth-sdk-m8 Defaults by layer](https://github.com/mano8/auth-sdk-m8#defaults-by-layer) section.
 
-### Google sign-in identity binding
+### OAuth providers
 
-A Google login enters an account only through the Google identity it is bound to,
-`(provider=GOOGLE, oauth_user_id=<Google sub>)`. The email Google asserts never selects an
-account. There is no implicit linking between Google and password identities:
+OAuth sign-in is provider-neutral. Each provider is one adapter in
+`auth_user_service/services/oauth_providers/` that turns the provider's answer into one
+`ExternalIdentity` (`provider`, `subject`, `email`, `email_verified`, `name`, `avatar`), plus its
+settings. The routes, the state store and the identity rules below are the same for every provider.
+Google is the only provider shipped; adding another needs no SDK, `fastapi-m8`, schema, plugin or
+host release.
 
-- Google must assert `email_verified: true`, to create an account or to enter one.
-- A new Google identity whose email already belongs to another account is refused. That covers a
-  PASSWORD account (the first superuser included) and a Google account bound to a different `sub`.
+- A provider is **enabled** when all its settings are set; a half-set provider fails startup, as
+  Google always has. `GET /meta` lists the enabled provider ids (`"oauth_providers": ["google"]`)
+  so a host shows one sign-in button per provider. Ids only: no client id or URI is published.
+- `{provider}` in a route must be an enabled id; anything else is `404`.
+- The state, the provider's PKCE verifier, the client's challenge and the `redirect_target` are
+  stored server-side in Redis under the `state` (10 minutes), so the callback needs no cookie and
+  also works as a cross-site form `POST`. A state started for one provider is refused at another's
+  callback.
+- `ExternalIdentity` applies `auth-sdk-m8`'s profile rules: `name` stripped and cut at 100,
+  `avatar` an absolute `https` URL of at most 255 characters (`http` too under `ENVIRONMENT=local`),
+  else `null`. `subject` is a non-empty string of at most 255 characters (an integer subject becomes
+  its decimal string). `email_verified` is true only for `true` or the string `"true"`.
+- `provider` is stored as a `VARCHAR(32)` provider id, and an account is bound by
+  `UNIQUE(provider, oauth_user_id)`: the same subject under two providers is two accounts.
+- The Google routes `/google-api/login-url/`, `/google-api/exchange/` and
+  `/google-auth/oauth-callback/` remain as **deprecated** aliases with identical behaviour.
+  `GOOGLE_OAUTH_REDIRECT_URI` may name either callback path; it must match Google Console.
+
+### OAuth sign-in identity binding
+
+An OAuth login enters an account only through the identity it is bound to,
+`(provider, oauth_user_id=<the provider's subject>)`; for Google that is
+`(provider=GOOGLE, oauth_user_id=<Google sub>)`. The email the provider asserts never selects an
+account. There is no implicit linking between identities, of the same provider or of two:
+
+- The provider must assert an email (`email_missing`) and assert it verified
+  (`email_unverified`), to create an account or to enter one.
+- A new identity whose email already belongs to another account is refused. That covers a
+  PASSWORD account (the first superuser included), an account of another provider, and an account
+  of the same provider bound to a different subject.
 - A disabled (`is_active=false`) account is refused before any token or session is issued.
 - A Google identity whose account an administrator deleted is blocked (see
   [Account deletion and Google identities](#account-deletion-and-google-identities)).
@@ -905,26 +939,27 @@ account. There is no implicit linking between Google and password identities:
   (`account_changed`, `inactive`, `blocked`). That locked section runs off the event loop.
 
 The callback's redirect carries only the one-time code, in the URL fragment, and sets **no**
-cookie. `POST /google-api/exchange/` checks the PKCE verifier, then sets the `refresh_token`
+cookie. `POST /oauth/exchange/` (or its alias `POST /google-api/exchange/`) checks the PKCE verifier, then sets the `refresh_token`
 cookie on its own response, with the password login's attributes (`HttpOnly`, `SameSite=Strict`,
 `Secure` outside `local`), so the client orders it with its other cookie-changing requests. The
 access token travels in the JSON body only, as for a password login; no access-token cookie is
 set. The body never carries the refresh token or the `code_challenge`. A client stores the cookie
 only when it sends the exchange with credentials (`credentials: "include"`).
 
-Every refusal carries the same detail (`Google sign-in could not be completed for this account.`),
-so the response does not reveal which rule fired. The callback is a top-level navigation from
-Google, so when its OAuth session names a `redirect_target` (checked against the redirect policy
-when it was stored), any refusal or exchange failure answers `303` to
-`<redirect_target>#auth_error=google_signin_failed` — one generic code. Without a target it
+Every refusal carries the same detail (`Google sign-in could not be completed for this account.`;
+`<Provider> sign-in …` for another provider), so the response does not reveal which rule fired.
+The callback is a top-level navigation from the provider, so when its OAuth session names a
+`redirect_target` (checked against the redirect policy when it was stored), any refusal or
+exchange failure answers `303` to `<redirect_target>#auth_error=google_signin_failed` for Google,
+`#auth_error=oauth_signin_failed` for any other provider — one generic code. Without a target it
 answers the generic JSON `400`. A failed token exchange never echoes its exception text; the
 exception type and upstream status go to the server log only. The reason goes to a `WARNING` log line
-(`event=google_login.refused reason=<reason> user_id=<id or ->`) and to the
-`oauth_attempts_total{provider="google", result="refused_<reason>"}` counter. The reasons are
-`email_unverified`, `subject_missing`, `email_in_use`, `subject_mismatch`, `inactive`, `blocked`,
-`provisioning_conflict` and `account_changed`. The log never contains the email, the Google `sub`, or a token.
+(`event=<provider>_login.refused reason=<reason> user_id=<id or ->`, e.g. `google_login.refused`)
+and to the `oauth_attempts_total{provider="<id>", result="refused_<reason>"}` counter; the label is
+always an enabled provider id. The reasons are `email_missing`, `email_unverified`, `subject_missing`, `email_in_use`, `subject_mismatch`, `inactive`, `blocked`,
+`provisioning_conflict` and `account_changed`. The log never contains the email, the provider subject, or a token.
 
-A GOOGLE account cannot change its email through `PATCH /profile/update/me/` (`403`); see
+An OAuth account (any provider) cannot change its email through `PATCH /profile/update/me/` (`403`); see
 [Email change](#email-change).
 
 #### Runbook: Google sign-in refused for a password account
@@ -1167,9 +1202,10 @@ issuer's sensitive routes refuse it in every mode, and its other routes honour a
 token until expiry outside `stateful` (see
 [Revocation and token modes](#revocation-and-token-modes)).
 
-Only an **administrator** deleting **another** GOOGLE account also bans its Google identity: it
-records a row in `<prefix>_identity_block` keyed by the SHA-256 of `google:<sub>` (the `sub` itself
-is never stored) and naming the deleted account's id. That Google account's next sign-in is refused
+Only an **administrator** deleting **another** OAuth account (Google or any other provider) also
+bans its identity: it records a row in `<prefix>_identity_block` keyed by the SHA-256 of
+`<provider>:<subject>`, e.g. `google:<sub>` (the subject itself is never stored) and naming the
+deleted account's id. That identity's next sign-in is refused
 (`refused_blocked`) and provisions nothing. A user who deletes their own account is not blocked and
 can come back as a new account.
 
@@ -1952,7 +1988,7 @@ Enabled with `METRICS_ENABLED=true`. The metric prefix is derived from `API_PREF
 | auth | `{prefix}auth_token_refresh_total` | Counter | result: success \| invalid \| revoked \| rate_limited |
 | auth | `{prefix}auth_logout_total` | Counter | — |
 | auth | `{prefix}auth_token_validation_failures_total` | Counter | reason: invalid \| revoked \| inactive |
-| auth | `{prefix}auth_oauth_attempts_total` | Counter | provider, result: success \| failed |
+| auth | `{prefix}auth_oauth_attempts_total` | Counter | provider (an enabled provider id), result: success \| failed \| `refused_<reason>` |
 | auth | `{prefix}auth_revocation_failure_total` | Counter | operation: access_blacklist \| refresh_allowlist \| db_session |
 | auth | `{prefix}auth_degraded_decision_total` | Counter | control: rate_limit \| refresh_validation \| session_write \| access_revocation; mode: fail_open \| fail_closed; reason: redis_unavailable \| revocation_failed |
 | auth | `{prefix}auth_redis_circuit_breaker_open` | Gauge | 1 = Redis unavailable (circuit open), 0 = Redis healthy (circuit closed) |

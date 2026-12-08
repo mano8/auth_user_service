@@ -14,6 +14,107 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [2.5.0] - 2026-12-08
+
+OAuth release. Google sign-in no longer sends an empty avatar or name to the
+client, which made every first Google sign-in fail in the host (`S1FA`,
+finding `N131`). OAuth is provider-neutral: adding a provider is one adapter,
+its settings and its tests in this repository, with no SDK, `fastapi-m8`,
+schema-enum, plugin or host release (`C4`, finding `N132`). No new provider
+ships. Requires `auth-sdk-m8` `3.4.0`; the examples require `fastapi-m8`
+`4.8.0`. `CONTRACT_VERSION` stays `"2.0"`: the new routes are additive and the
+Google routes keep their behaviour. One revision per tracked compose migration
+chain changes `auth_user.provider` to `VARCHAR(32)` and replaces
+`UNIQUE(oauth_user_id)` with `UNIQUE(provider, oauth_user_id)`. It rewrites no
+data and `2.4.0` still runs on it, so it can be applied ahead of the rollout.
+
+### Fixed
+
+- **Google sign-in no longer sends `""` as the avatar or name** (`N131`). The
+  one-time auth-code payload built its user object with
+  `(value or "")[:limit]`, so an account without an avatar (every account
+  Google created) sent `"avatar": ""`, which the published `astro-auth-m8`
+  exchange schema refuses as a URL. The user object now comes only from
+  `auth-sdk-m8`'s `normalize_profile_fields`. A missing or empty name or avatar
+  is `null`. An avatar that is not an absolute `https` URL of at most 255
+  characters (`http` too under `ENVIRONMENT=local`) is `null`, never
+  truncated. The name is cut at the 100-character column. The email is
+  normalized, and a missing one fails before the code is stored.
+
+### Added
+
+- **Provider-neutral OAuth routes:** `GET /oauth/{provider}/login-url/`,
+  `GET` and `POST /oauth/{provider}/callback/` (a `form_post` callback answers
+  `303`), and `POST /oauth/exchange/`. The state, the PKCE verifier and the
+  redirect target stay server-side, keyed by state; a state never crosses
+  providers; code and state are bounded. An id with no enabled adapter is
+  `404`. A failed sign-in of a provider other than Google redirects to
+  `<redirect_target>#auth_error=oauth_signin_failed`.
+- **`/meta` lists the enabled providers** in `oauth_providers` (e.g.
+  `["google"]`), so a client renders one button per provider.
+- **One identity model and adapter protocol**
+  (`auth_user_service.services.oauth_providers`). `ExternalIdentity` is built
+  only through `ExternalIdentity.build`:
+  - the profile fields follow the `auth-sdk-m8` rules;
+  - the subject is non-empty, at most 255 characters, and an integer becomes
+    its decimal string;
+  - `email_verified` is true only for `true` or `"true"`.
+
+  Google runs on this protocol (`GoogleOAuthAdapter`) with unchanged
+  behaviour; a Google answer without a name or picture now maps to `null`
+  instead of failing validation.
+- `check_oauth_provider_settings`: the settings rule every provider follows
+  (client id and secret together, a fixed callback URI, `https` outside
+  `local`; a half-set provider fails startup). Google's setting names and
+  messages are unchanged.
+- The refusal reason `email_missing`
+  (`oauth_attempts_total{result="refused_email_missing"}`).
+
+### Changed
+
+- **Accounts bind per provider.** An OAuth account is found by
+  `(provider, subject)` only: the same subject under two providers is two
+  accounts. A second provider's verified email never enters the first
+  provider's account, a password account, or another subject's account; it is
+  refused, never linked. `S1`'s rules hold for every provider: an asserted,
+  verified email is required, deletion blocks the identity, the email of an
+  OAuth account cannot be changed, and the locked re-check applies.
+- **Storage:** `auth_user.provider` is `VARCHAR(32)`, read and written as an
+  open provider id (the upper-case id is stored as the enum stored it; a
+  malformed id is refused on write). Revisions `47ba271c0e92`
+  (`postgres_m8`), `94f44ff568fe` (`rs256_m8`), `9c8520e91cb4`
+  (`quickstart_m8`) and `d7057baf42ad` (`metrics_m8`). Their downgrade refuses
+  while any row holds a provider other than `PASSWORD`/`GOOGLE`, or one
+  subject is bound under two providers. A stack that autogenerates its first
+  revision at boot (`hardened_m8`) gets the column as a plain `VARCHAR(32)`:
+  the generated revision imports no application code. Such a stack keeps the
+  schema it generated at its first boot. `2.5.0` runs on a schema `2.4.0`
+  generated (the provider enum and the old unique constraint), which holds
+  `password` and `google` only.
+- **Deprecated:** `/google-api/login-url/`, `/google-api/exchange/` and
+  `/google-auth/oauth-callback/` remain as aliases of the generic routes with
+  identical behaviour: the same details, `google_signin_failed`, and `503`
+  when Google is not configured. They are marked deprecated in the OpenAPI
+  schema and the route inventory.
+- `oauth_attempts_total`: the `provider` label is the provider id.
+- The `role_admin` parameter `block_google_identity` is renamed
+  `block_oauth_identity`.
+- `auth-sdk-m8` floor `>=3.4.0`, service lock `3.4.0`. Examples:
+  `fastapi-m8` floor `>=4.8.0` (`fastapi_full`, `fastapi_minimal`, the
+  database-integration workflow); the `fastapi_full` lock moves to
+  `fastapi-m8` `4.8.0` and `auth-sdk-m8` `3.4.0`.
+- **Compose stacks pinned to `tepochtli/fa-auth-m8:2.5.0`**: `hardened_m8`
+  (base + `production`) and `vault_dev_m8`, with `README.md`, `DOCKERHUB.md`
+  and the stack READMEs.
+
+### Documentation
+
+- README: the route table, an *OAuth providers* section (adding a provider),
+  the identity-binding rules for every provider, and the metrics row. The env
+  template comments name `/oauth/{provider}/login-url/` beside its alias.
+
+---
+
 ## [2.4.0] - 2026-12-07
 
 Account-security release: Google login is bound to the Google identity

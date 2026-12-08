@@ -110,7 +110,7 @@ class TestDeleteUser:
                 user_id=superuser.id,
             )
 
-        assert delete.call_args.kwargs["block_google_identity"] is False
+        assert delete.call_args.kwargs["block_oauth_identity"] is False
 
 
 class TestUpdateUserResponseContract:

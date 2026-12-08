@@ -42,13 +42,19 @@ from auth_sdk_m8.schemas.base import AuthProviderType, RoleType
 from auth_user_service.db_models.identity_blocks import IdentityBlock
 from auth_user_service.db_models.sessions import ClientSession
 from auth_user_service.db_models.users import User
-from auth_user_service.routes import google_auth
-from auth_user_service.routes.google_auth import (
+from auth_user_service.routes import oauth as google_auth
+from auth_user_service.routes.oauth import (
     _REFUSAL_DETAIL,
     _perform_oauth_exchange,
-    _resolve_google_user,
+    _resolve_user,
 )
+from auth_user_service.routes.oauth import _CallbackContext
 from auth_user_service.schemas.google import OAuthGoogleToken
+from auth_user_service.services.oauth_providers import ProviderLogin
+from auth_user_service.services.oauth_providers.google import (
+    google_identity,
+    google_tokens,
+)
 from auth_user_service.services.generation import GenerationController
 from auth_user_service.services.google_identity import (
     GoogleIdentityController,
@@ -62,10 +68,14 @@ from auth_user_service.services.identity_blocks import (
 from auth_user_service.services.role_admin import delete_user_account
 from auth_user_service.services.users import UserController
 from tests.utils.fresh import login_session
+from tests.utils.oauth import google_adapter
 
 pytestmark = pytest.mark.security
 
-_ROUTE = "auth_user_service.routes.google_auth"
+_ROUTE = "auth_user_service.routes.oauth"
+_GOOGLE_EXCHANGE = (
+    "auth_user_service.services.oauth.OAuthController.get_google_access_token"
+)
 
 
 def _token(
@@ -86,6 +96,11 @@ def _token(
     )
 
 
+def _login(token: OAuthGoogleToken) -> ProviderLogin:
+    """What the Google adapter makes of *token* (C4)."""
+    return ProviderLogin(identity=google_identity(token), tokens=google_tokens(token))
+
+
 def _new_email() -> str:
     return f"g_{uuid.uuid4().hex[:10]}@example.com"
 
@@ -99,7 +114,7 @@ def metrics() -> Iterator[MagicMock]:
 
 def _refused(session: Session, token: OAuthGoogleToken) -> HTTPException:
     with pytest.raises(HTTPException) as exc:
-        _resolve_google_user(session, token)
+        _resolve_user(session, _login(token))
     return exc.value
 
 
@@ -212,7 +227,7 @@ def _delete(session: Session, user: User, *, actor: User, block: bool) -> None:
         session=session,
         actor=login_session(session, actor),
         target_id=user.id,
-        block_google_identity=block,
+        block_oauth_identity=block,
         self_service=actor.id == user.id,
     )
 
@@ -225,7 +240,7 @@ def test_self_deleted_google_user_comes_back_as_a_new_account(
     old_id, sub, email = google_user.id, google_user.oauth_user_id, google_user.email
     _delete(db_session, google_user, actor=google_user, block=False)
 
-    user = _resolve_google_user(db_session, _token(email=email, sub=sub))
+    user = _resolve_user(db_session, _login(_token(email=email, sub=sub)))
 
     assert user.id != old_id
     assert user.oauth_user_id == sub
@@ -282,7 +297,7 @@ def test_unblocked_identity_can_sign_in_again(
     assert IdentityBlockController.unblock_deleted_user(db_session, deleted_id) == 1
     assert IdentityBlockController.unblock_deleted_user(db_session, deleted_id) == 0
 
-    user = _resolve_google_user(db_session, _token(email=email, sub=sub))
+    user = _resolve_user(db_session, _login(_token(email=email, sub=sub)))
     assert user.oauth_user_id == sub
     assert user.id != deleted_id
 
@@ -340,7 +355,7 @@ def test_race_loser_enters_the_winners_account(db_session) -> None:
 
     with _losing_create(winner):
         user = GoogleIdentityController.resolve(
-            db_session, _token(email=email, sub=sub)
+            db_session, google_identity(_token(email=email, sub=sub))
         )
 
     assert user.id == winner_id
@@ -352,7 +367,9 @@ def test_race_lost_to_a_password_account_is_refused(db_session) -> None:
 
     with _losing_create(holder):
         with pytest.raises(GoogleLoginRefused) as exc:
-            GoogleIdentityController.resolve(db_session, _token(email=email, sub=sub))
+            GoogleIdentityController.resolve(
+                db_session, google_identity(_token(email=email, sub=sub))
+            )
 
     assert exc.value.reason is GoogleLoginRefusal.EMAIL_IN_USE
 
@@ -361,7 +378,7 @@ def test_unexplained_conflict_is_a_refusal_not_a_500(db_session) -> None:
     token = _token(email=_new_email(), sub=f"sub-{uuid.uuid4().hex}")
     with _losing_create(None):
         with pytest.raises(GoogleLoginRefused) as exc:
-            GoogleIdentityController.resolve(db_session, token)
+            GoogleIdentityController.resolve(db_session, google_identity(token))
 
     assert exc.value.reason is GoogleLoginRefusal.PROVISIONING_CONFLICT
 
@@ -370,16 +387,17 @@ def test_unexplained_conflict_is_a_refusal_not_a_500(db_session) -> None:
 
 
 def test_existing_google_user_keeps_logging_in(db_session, google_user) -> None:
-    user = _resolve_google_user(
-        db_session, _token(email=google_user.email, sub=google_user.oauth_user_id)
+    user = _resolve_user(
+        db_session,
+        _login(_token(email=google_user.email, sub=google_user.oauth_user_id)),
     )
     assert user.id == google_user.id
 
 
 def test_bound_account_is_found_by_sub_not_email(db_session, google_user) -> None:
     """A Google user whose Google address changed still reaches their account."""
-    user = _resolve_google_user(
-        db_session, _token(email=_new_email(), sub=google_user.oauth_user_id)
+    user = _resolve_user(
+        db_session, _login(_token(email=_new_email(), sub=google_user.oauth_user_id))
     )
     assert user.id == google_user.id
 
@@ -388,7 +406,7 @@ def test_new_identity_provisions_a_bound_google_account(db_session) -> None:
     email = _new_email()
     sub = f"sub-{uuid.uuid4().hex}"
 
-    user = _resolve_google_user(db_session, _token(email=email.upper(), sub=sub))
+    user = _resolve_user(db_session, _login(_token(email=email.upper(), sub=sub)))
 
     assert user.email == email
     assert user.provider == AuthProviderType.GOOGLE
@@ -434,7 +452,7 @@ def test_every_refusal_is_indistinguishable(
 async def _exchange(session: Session, token: OAuthGoogleToken):
     with (
         patch(
-            f"{_ROUTE}.OAuthController.get_google_access_token",
+            _GOOGLE_EXCHANGE,
             new_callable=AsyncMock,
             return_value=token,
         ),
@@ -445,11 +463,15 @@ async def _exchange(session: Session, token: OAuthGoogleToken):
         response = await _perform_oauth_exchange(
             session,
             MagicMock(),
+            google_adapter("https://auth.example.com/user/google-auth/oauth-callback/"),
             "google-code",
-            "verifier",
-            "https://auth.example.com/user/google-auth/oauth-callback/",
-            "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef/cb.html",
-            "challenge",
+            _CallbackContext(
+                code_verifier="verifier",
+                redirect_target=(
+                    "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef/cb.html"
+                ),
+                code_challenge="challenge",
+            ),
             "state-1",
         )
     return response, session_store, refresh_store
@@ -517,7 +539,7 @@ def test_confirm_locked_accepts_the_bound_active_account(
     db_session, google_user
 ) -> None:
     GoogleIdentityController.confirm_locked(
-        db_session, google_user, google_user.oauth_user_id
+        db_session, google_user, "google", google_user.oauth_user_id
     )
 
 
@@ -551,7 +573,9 @@ def test_confirm_locked_refuses_an_account_changed_since_the_resolution(
     db_session.commit()
 
     with pytest.raises(GoogleLoginRefused) as exc:
-        GoogleIdentityController.confirm_locked(db_session, google_user, subject)
+        GoogleIdentityController.confirm_locked(
+            db_session, google_user, "google", subject
+        )
     assert exc.value.reason is reason
     assert exc.value.user_id == google_user.id
 
@@ -640,7 +664,7 @@ def _refused_callback(app_client, sample_user, redirect_target: str):
             },
         ),
         patch(
-            f"{_ROUTE}.OAuthController.get_google_access_token",
+            _GOOGLE_EXCHANGE,
             new_callable=AsyncMock,
             return_value=_token(email=sample_user.email, sub="sub-attacker"),
         ),

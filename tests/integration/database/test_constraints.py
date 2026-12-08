@@ -267,7 +267,7 @@ class TestIdentityBlock:
             session=it_session,
             actor=login_actor(it_session, make_superuser(it_session)),
             target_id=user_id,
-            block_google_identity=True,
+            block_oauth_identity=True,
         )
 
         assert it_session.get(User, user_id) is None

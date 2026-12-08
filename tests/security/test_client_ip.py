@@ -407,7 +407,7 @@ def _limiter_ips(app_client, peer: str, path: str, body, xff: str) -> list[str]:
         return False  # stop right after the limiter: answer 429
 
     target = (
-        "auth_user_service.routes.oauth_login.ExchangeRateLimiter.is_allowed"
+        "auth_user_service.routes.oauth.ExchangeRateLimiter.is_allowed"
         if "exchange" in path
         else "auth_user_service.routes.login.LoginIpRateLimiter.is_allowed"
     )
@@ -422,7 +422,7 @@ def _limiter_ips(app_client, peer: str, path: str, body, xff: str) -> list[str]:
             return_value=True,
         ),
         patch(
-            "auth_user_service.routes.oauth_login.get_redis_client",
+            "auth_user_service.routes.oauth.get_redis_client",
             return_value=MagicMock(),
         ),
     ):
