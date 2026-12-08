@@ -85,6 +85,19 @@ def _check_web_target(
         _refuse("http redirect targets are not allowed in production.")
 
 
+def _check_pinned(
+    redirect_target: str, scheme: str, prefixes: list[str], production: bool
+) -> None:
+    """Refuse an unpinned production extension target, or one outside the pins."""
+    if scheme == _EXTENSION_SCHEME and not prefixes and production:
+        _refuse(
+            "chrome-extension redirect targets require OAUTH_ALLOWED_REDIRECT_PREFIXES "
+            "in production (set exact extension IDs to prevent open redirect)."
+        )
+    if prefixes and not uri_prefix_match_any(redirect_target, prefixes):
+        _refuse("redirect_target not in allowed prefixes.")
+
+
 def validate_redirect_target(redirect_target: str, config: RedirectSettings) -> None:
     """Validate redirect_target string, scheme, and prefix restrictions.
 
@@ -107,13 +120,7 @@ def validate_redirect_target(redirect_target: str, config: RedirectSettings) -> 
     production = _is_production(config)
     if scheme in WEB_SCHEMES:
         _check_web_target(scheme, parsed.hostname, prefixes, production)
-    if scheme == _EXTENSION_SCHEME and not prefixes and production:
-        _refuse(
-            "chrome-extension redirect targets require OAUTH_ALLOWED_REDIRECT_PREFIXES "
-            "in production (set exact extension IDs to prevent open redirect)."
-        )
-    if prefixes and not uri_prefix_match_any(redirect_target, prefixes):
-        _refuse("redirect_target not in allowed prefixes.")
+    _check_pinned(redirect_target, scheme, prefixes, production)
 
 
 def is_safe_http_redirect(hostname: str | None) -> bool:
