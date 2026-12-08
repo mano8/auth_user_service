@@ -16,11 +16,15 @@ be the closed ``authprovidertype`` enum, so a new provider needed an
 Which ids may sign in is decided by the provider registry
 (:mod:`auth_user_service.services.oauth_providers.registry`); this type only
 refuses an id that is not well formed.
+
+A revision Alembic autogenerates renders the column as its plain
+``sa.String(length=32)`` (:func:`render_alembic_item`), so no migration file
+imports application code.
 """
 
 import re
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Dialect
@@ -75,3 +79,23 @@ class ProviderIdType(sa.types.TypeDecorator[str]):
         """Return the stored id lower-case, as the code compares it."""
         del dialect
         return None if value is None else value.lower()
+
+
+def render_alembic_item(
+    type_: str, obj: object, autogen_context: object
+) -> str | Literal[False]:
+    """Alembic ``render_item`` hook: render :class:`ProviderIdType` as its impl.
+
+    Autogenerate would otherwise write the decorator's import path
+    (``auth_user_service.db_models.provider.ProviderIdType(length=32)``) into
+    the revision without importing it, and the revision would fail with
+    ``NameError`` when it runs. The stored column is a plain ``VARCHAR(32)``,
+    which is what the tracked revisions declare too.
+
+    Returns:
+        The rendered type, or ``False`` for Alembic's default rendering.
+    """
+    del autogen_context
+    if type_ == "type" and isinstance(obj, ProviderIdType):
+        return f"sa.String(length={PROVIDER_ID_MAX_LENGTH})"
+    return False

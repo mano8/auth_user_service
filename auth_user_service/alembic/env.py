@@ -21,6 +21,7 @@ from auth_user_service.core.config import settings
 from auth_user_service.core.utc_session import pin_utc_session
 
 import auth_user_service.db_models  # noqa: F401
+from auth_user_service.db_models.provider import render_alembic_item
 
 
 # ---------------------------------------------------------------------
@@ -84,6 +85,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         compare_type=True,
         include_object=include_object,  # type: ignore[arg-type]
+        render_item=render_alembic_item,
         version_table=VERSION_TABLE,
         version_locations=VERSION_LOCATIONS,
     )
@@ -118,6 +120,7 @@ def run_migrations_online() -> None:
             target_metadata=target_metadata,
             compare_type=True,
             include_object=include_object,  # type: ignore[arg-type]
+            render_item=render_alembic_item,
             version_table=VERSION_TABLE,
             version_locations=VERSION_LOCATIONS,
         )
